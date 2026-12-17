@@ -1,0 +1,330 @@
+package com.optimizer.gameboost.shizuku
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlinx.coroutines.runBlocking
+
+class ShizukuShellTest {
+
+    // ---- isSafe() ----
+
+    @Test
+    fun isSafe_allowsNormalGamePackages() {
+        assertTrue(ShizukuShell.isSafe("com.example.game"))
+        assertTrue(ShizukuShell.isSafe("com.dts.freefireth"))
+        assertTrue(ShizukuShell.isSafe("com.nexon.bluearchive"))
+        assertTrue(ShizukuShell.isSafe("com.garena.game.kgvn"))
+        assertTrue(ShizukuShell.isSafe("com.example.vibe"))
+    }
+
+    @Test
+    fun isSafe_blocksProtectedPackageExactAndChild() {
+        assertFalse(ShizukuShell.isSafe("android"))
+        assertFalse(ShizukuShell.isSafe("com.android.systemui"))
+        assertFalse(ShizukuShell.isSafe("com.miui.home.xxx"))
+        assertFalse(ShizukuShell.isSafe("com.google.android.gms"))
+    }
+
+    @Test
+    fun isSafe_blocksProtectedPackageCaseInsensitive() {
+        assertFalse(ShizukuShell.isSafe("COM.ANDROID.SYSTEMUI"))
+    }
+
+    @Test
+    fun isSafe_blocksSensitiveAppsAndKeywords() {
+        assertFalse(ShizukuShell.isSafe("com.vnpay.app"))
+        assertFalse(ShizukuShell.isSafe("com.example.mybanking"))
+        assertFalse(ShizukuShell.isSafe("vn.com.vietcombank.mobile"))
+        assertFalse(ShizukuShell.isSafe("com.mservice.momo"))
+        assertFalse(ShizukuShell.isSafe("com.acme.vnid.app"))
+        assertFalse(ShizukuShell.isSafe("com.zing.zalo"))
+        assertFalse(ShizukuShell.isSafe("com.facebook.orca"))
+    }
+
+    @Test
+    fun isSafe_blocksSensitiveSegments() {
+        assertFalse(ShizukuShell.isSafe("com.example.acb.app"))
+        assertFalse(ShizukuShell.isSafe("vn.pay.wallet"))
+    }
+
+    @Test
+    fun isSafe_rejectsInvalidPackageFormat() {
+        assertFalse(ShizukuShell.isSafe(""))
+        assertFalse(ShizukuShell.isSafe("nodots"))
+        assertFalse(ShizukuShell.isSafe("com.example.game; rm -rf /"))
+        assertFalse(ShizukuShell.isSafe("com.app\$(id)"))
+        assertFalse(ShizukuShell.isSafe("1com.example.game"))
+    }
+
+    // ---- buildDowngradeCommand() ----
+
+    @Test
+    fun buildCommand_tiramisuUsesSetDownscale() {
+        assertEquals(
+            "device_config put game_overlay com.example.game mode=2,downscaleFactor=0.5 && cmd game mode performance com.example.game",
+            ShizukuShell.buildDowngradeCommand("com.example.game", "0.5", 34)
+        )
+        assertEquals(
+            "device_config put game_overlay com.dts.freefireth mode=2,downscaleFactor=0.8 && cmd game mode performance com.dts.freefireth",
+            ShizukuShell.buildDowngradeCommand("com.dts.freefireth", "0.8", 33)
+        )
+        assertEquals(
+            "device_config put game_overlay com.garena.game.kgvn mode=2,downscaleFactor=0.75 && cmd game mode performance com.garena.game.kgvn",
+            ShizukuShell.buildDowngradeCommand("com.garena.game.kgvn", "0.75", 33)
+        )
+    }
+
+    @Test
+    fun buildCommand_tiramisuDisableResets() {
+        assertEquals(
+            "device_config delete game_overlay com.example.game; cmd game reset com.example.game",
+            ShizukuShell.buildDowngradeCommand("com.example.game", "disable", 33)
+        )
+        assertEquals(
+            "device_config delete game_overlay com.dts.freefireth; cmd game reset com.dts.freefireth",
+            ShizukuShell.buildDowngradeCommand("com.dts.freefireth", "disable", 34)
+        )
+    }
+
+    @Test
+    fun buildCommand_sSdkUsesLegacyDownscale() {
+        assertEquals(
+            "cmd game downscale 0.7 com.example.game",
+            ShizukuShell.buildDowngradeCommand("com.example.game", "0.7", 31)
+        )
+        assertEquals(
+            "cmd game downscale 0.5 com.nexon.bluearchive",
+            ShizukuShell.buildDowngradeCommand("com.nexon.bluearchive", "0.5", 31)
+        )
+        assertEquals(
+            "cmd game downscale disable com.nexon.bluearchive",
+            ShizukuShell.buildDowngradeCommand("com.nexon.bluearchive", "disable", 32)
+        )
+    }
+
+    @Test
+    fun buildCommand_unsupportedSdkReturnsNull() {
+        assertNull(ShizukuShell.buildDowngradeCommand("com.example.game", "0.5", 30))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.dts.freefireth", "0.8", 30))
+    }
+
+    @Test
+    fun buildCommand_invalidRatioReturnsNull() {
+        assertNull(ShizukuShell.buildDowngradeCommand("com.example.game", "0", 34))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.dts.freefireth", "0.0", 33))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.example.game", "0.05", 34))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.example.game", "1.5", 34))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.example.game", "0.5;id", 34))
+    }
+
+    @Test
+    fun buildCommand_ratioOneIsValid() {
+        assertEquals(
+            "device_config put game_overlay com.example.game mode=2,downscaleFactor=1.0 && cmd game mode performance com.example.game",
+            ShizukuShell.buildDowngradeCommand("com.example.game", "1.0", 34)
+        )
+        assertEquals(
+            "device_config put game_overlay com.garena.game.kgvn mode=2,downscaleFactor=1.0 && cmd game mode performance com.garena.game.kgvn",
+            ShizukuShell.buildDowngradeCommand("com.garena.game.kgvn", "1.0", 34)
+        )
+    }
+
+    @Test
+    fun buildCommand_invalidPackageReturnsNull() {
+        assertNull(ShizukuShell.buildDowngradeCommand("bad pkg", "0.5", 34))
+        assertNull(ShizukuShell.buildDowngradeCommand("com.app; reboot", "0.8", 33))
+    }
+
+    // ---- zen mode ----
+
+    @Test
+    fun zenMode_validation() {
+        assertTrue(ShizukuShell.isValidZenMode(0))
+        assertTrue(ShizukuShell.isValidZenMode(1))
+        assertFalse(ShizukuShell.isValidZenMode(2))
+        assertFalse(ShizukuShell.isValidZenMode(-1))
+    }
+
+    @Test
+    fun zenMode_parse() {
+        assertEquals(1, ShizukuShell.parseZenMode("1\n"))
+        assertEquals(0, ShizukuShell.parseZenMode(" 0 "))
+        assertNull(ShizukuShell.parseZenMode("null"))
+        assertNull(ShizukuShell.parseZenMode(""))
+        assertNull(ShizukuShell.parseZenMode("9"))
+    }
+
+    @Test
+    fun restoreBackground_rejectsInvalidPackage() = runBlocking {
+        val result = ShizukuShell.restoreBackground("com.example.game;id")
+
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun zenMode_commandsRejectInvalidMode() = runBlocking {
+        val result = ShizukuShell.setZenMode(2)
+
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun zenMode_buildCommandUsesPriorityNotOn() {
+        assertEquals("cmd notification set_dnd priority", ShizukuShell.buildZenModeCommand(1))
+        assertEquals("cmd notification set_dnd off", ShizukuShell.buildZenModeCommand(0))
+        assertNull(ShizukuShell.buildZenModeCommand(2))
+        assertNull(ShizukuShell.buildZenModeCommand(-1))
+    }
+
+    @Test
+    fun headsUp_parseAndBuildCommand() {
+        assertEquals(1, ShizukuShell.parseHeadsUpEnabled("1\n"))
+        assertEquals(0, ShizukuShell.parseHeadsUpEnabled("0"))
+        assertEquals(1, ShizukuShell.parseHeadsUpEnabled("null"))
+        assertEquals(1, ShizukuShell.parseHeadsUpEnabled(""))
+        assertNull(ShizukuShell.parseHeadsUpEnabled("error"))
+        assertEquals("settings put global heads_up_notifications_enabled 0", ShizukuShell.buildHeadsUpCommand(false))
+        assertEquals("settings put global heads_up_notifications_enabled 1", ShizukuShell.buildHeadsUpCommand(true))
+    }
+
+
+    @Test
+    fun downscale_parse() {
+        val pkg = "com.example.game"
+        assertEquals("APPLIED:0.5", ShizukuShell.parseDownscaleState("Package: $pkg\n  Scaling: 0.5", pkg))
+        assertEquals("APPLIED:0.7", ShizukuShell.parseDownscaleState("*Dump GameManagerService*\n[Name:com.garena.ffvn Modes: {2=[Game Mode:2,Scaling:0.7,Use Angle:false,Fps:,Loading Boost Duration:-1]}]", "com.garena.ffvn"))
+        assertEquals("NOT_APPLIED", ShizukuShell.parseDownscaleState("$pkg\n scaling=1.0", pkg))
+        assertEquals("UNKNOWN", ShizukuShell.parseDownscaleState("com.other.app scaling=0.5", pkg))
+        assertEquals("UNKNOWN", ShizukuShell.parseDownscaleState("x", "bad pkg"))
+    }
+
+    @Test
+    fun platformCompatDownscale_parse() {
+        val sample = """
+            ChangeId(168419799; name=DOWNSCALED; disabled; packageOverrides={com.dts.freefireth=true, com.nexon.bluearchive=true, com.garena.game.kgvn=false}; overridable)
+            ChangeId(176926829; name=DOWNSCALE_70; disabled; packageOverrides={com.dts.freefireth=true, com.nexon.bluearchive=false}; overridable)
+            ChangeId(189969734; name=DOWNSCALE_85; disabled; packageOverrides={com.nexon.bluearchive=true, com.garena.game.kgvn=true, com.dts.freefireth=false}; overridable)
+        """.trimIndent()
+
+        assertEquals("APPLIED:0.7", ShizukuShell.parsePlatformCompatDownscaleState(sample, "com.dts.freefireth"))
+        assertEquals("APPLIED:0.85", ShizukuShell.parsePlatformCompatDownscaleState(sample, "com.nexon.bluearchive"))
+        // DOWNSCALE_85=true nhưng cờ tổng DOWNSCALED=false -> NOT_APPLIED
+        assertEquals("NOT_APPLIED", ShizukuShell.parsePlatformCompatDownscaleState(sample, "com.garena.game.kgvn"))
+        assertEquals("NOT_APPLIED", ShizukuShell.parsePlatformCompatDownscaleState(sample, "com.other.game"))
+        assertEquals("UNKNOWN", ShizukuShell.parsePlatformCompatDownscaleState("unrelated output", "com.dts.freefireth"))
+    }
+
+    // ---- buildLaunchCommand / launchApp ----
+
+    @Test
+    fun buildLaunchCommand_usesAmStartWhenComponentValid() {
+        assertEquals(
+            "am start -n com.dts.freefireth/.FFMainActivity",
+            ShizukuShell.buildLaunchCommand("com.dts.freefireth", "com.dts.freefireth/.FFMainActivity")
+        )
+        assertEquals(
+            "am start -n com.nexon.bluearchive/com.nexon.bluearchive.MainActivity",
+            ShizukuShell.buildLaunchCommand("com.nexon.bluearchive", "com.nexon.bluearchive/com.nexon.bluearchive.MainActivity")
+        )
+    }
+
+    @Test
+    fun buildLaunchCommand_usesMonkeyWhenComponentOmitted() {
+        assertEquals(
+            "monkey -p com.dts.freefireth -c android.intent.category.LAUNCHER 1",
+            ShizukuShell.buildLaunchCommand("com.dts.freefireth")
+        )
+    }
+
+    @Test
+    fun buildLaunchCommand_rejectsInvalidPackageOrComponent() {
+        assertNull(ShizukuShell.buildLaunchCommand("bad pkg"))
+        assertNull(ShizukuShell.buildLaunchCommand("com.dts.freefireth;id"))
+        assertNull(ShizukuShell.buildLaunchCommand("com.dts.freefireth", "com.other.pkg/.MainActivity"))
+        assertNull(ShizukuShell.buildLaunchCommand("com.dts.freefireth", "com.dts.freefireth/.Main;id"))
+        assertNull(ShizukuShell.buildLaunchCommand("com.dts.freefireth", "com.dts.freefireth/"))
+    }
+
+    @Test
+    fun launchApp_rejectsInvalidPackage() = runBlocking {
+        val result = ShizukuShell.launchApp("com.dts.freefireth;id")
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun binaryGlobalSettings_parseAndBuildCommands() {
+        assertEquals(1, ShizukuShell.parseBinarySetting("1\n"))
+        assertEquals(0, ShizukuShell.parseBinarySetting("0"))
+        assertNull(ShizukuShell.parseBinarySetting("null"))
+        assertNull(ShizukuShell.parseBinarySetting(""))
+        assertNull(ShizukuShell.parseBinarySetting("2"))
+
+        assertEquals(
+            "settings put global wifi_scan_always_enabled 0",
+            ShizukuShell.buildGlobalBinarySettingCommand("wifi_scan_always_enabled", false)
+        )
+        assertEquals(
+            "settings put global ble_scan_always_enabled 1",
+            ShizukuShell.buildGlobalBinarySettingCommand("ble_scan_always_enabled", true)
+        )
+        assertNull(ShizukuShell.buildGlobalBinarySettingCommand("adb_enabled", false))
+    }
+
+    @Test
+    fun trimRamCommand_enforcesSafetyWhitelist() {
+        assertEquals(
+            "am kill com.facebook.katana && (am send-trim-memory com.facebook.katana COMPLETE 2>/dev/null || true)",
+            ShizukuShell.buildTrimRamCommand("com.facebook.katana")
+        )
+        assertNull(ShizukuShell.buildTrimRamCommand("com.android.systemui"))
+        assertNull(ShizukuShell.buildTrimRamCommand("com.mservice.momo"))
+        assertNull(ShizukuShell.buildTrimRamCommand("bad;pkg"))
+    }
+
+    @Test
+    fun gameModeCommand_checksSdkAndValidModes() {
+        assertNull(ShizukuShell.buildGameModeCommand("com.dts.freefireth", "performance", 30))
+        assertEquals(
+            "cmd game mode performance com.dts.freefireth",
+            ShizukuShell.buildGameModeCommand("com.dts.freefireth", "performance", 31)
+        )
+        assertEquals(
+            "cmd game mode standard com.dts.freefireth",
+            ShizukuShell.buildGameModeCommand("com.dts.freefireth", "standard", 33)
+        )
+        assertNull(ShizukuShell.buildGameModeCommand("com.dts.freefireth", "ultra", 33))
+        assertNull(ShizukuShell.buildGameModeCommand("bad pkg", "performance", 33))
+    }
+
+    @Test
+    fun refreshRateSettings_parseSetAndRestoreCommands() {
+        assertEquals("", ShizukuShell.parseRefreshRateSetting("null\n"))
+        assertEquals("", ShizukuShell.parseRefreshRateSetting(""))
+        assertEquals("120.0", ShizukuShell.parseRefreshRateSetting("120.0\n"))
+        assertEquals("60", ShizukuShell.parseRefreshRateSetting("60"))
+
+        assertEquals(
+            "settings put system min_refresh_rate 60",
+            ShizukuShell.buildSetRefreshRateCommand("min_refresh_rate", 60)
+        )
+        assertEquals(
+            "settings put system peak_refresh_rate 120",
+            ShizukuShell.buildSetRefreshRateCommand("peak_refresh_rate", 120)
+        )
+        assertNull(ShizukuShell.buildSetRefreshRateCommand("screen_brightness", 60))
+        assertNull(ShizukuShell.buildSetRefreshRateCommand("min_refresh_rate", 15))
+
+        assertEquals(
+            "settings delete system min_refresh_rate",
+            ShizukuShell.buildRestoreRefreshRateCommand("min_refresh_rate", "")
+        )
+        assertEquals(
+            "settings put system peak_refresh_rate 120.0",
+            ShizukuShell.buildRestoreRefreshRateCommand("peak_refresh_rate", "120.0")
+        )
+        assertNull(ShizukuShell.buildRestoreRefreshRateCommand("peak_refresh_rate", "120;id"))
+    }
+}

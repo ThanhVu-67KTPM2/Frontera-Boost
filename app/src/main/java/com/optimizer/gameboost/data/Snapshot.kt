@@ -1,0 +1,45 @@
+package com.optimizer.gameboost.data
+
+import kotlinx.serialization.Serializable
+
+/** Trạng thái gốc của một app trước khi Gaming Profile siết nó. */
+@Serializable
+data class AppSnapshot(
+    val pkg: String,
+    /** Giá trị gốc của appops RUN_ANY_IN_BACKGROUND (allow/ignore/deny/default/...). */
+    val appOpsMode: String,
+    /** Standby bucket gốc (từ `am get-standby-bucket`), dùng nguyên văn để khôi phục. */
+    val standbyBucket: String
+)
+
+/** Snapshot toàn bộ thay đổi của một phiên Gaming Profile. Được lưu TRƯỚC mọi lệnh thay đổi. */
+@Serializable
+data class Snapshot(
+    val gamePkg: String,
+    val createdAt: Long,
+    val apps: List<AppSnapshot>,
+    /** true = đã/sẽ đổi downscale của game, cần reset khi rollback. */
+    val downscaleApplied: Boolean,
+    /** Phiên bản schema để các snapshot cũ vẫn có thể được nâng cấp về sau. */
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    /** Giá trị zen_mode gốc trước khi bật DND; null nếu chưa đổi DND hoặc snapshot cũ. */
+    val zenMode: Int? = null,
+    /** Giá trị gốc `heads_up_notifications_enabled` (0/1) trước khi chặn thông báo nổi; null nếu chưa đổi. */
+    val headsUpEnabled: Int? = null,
+    /** Giá trị gốc `wifi_scan_always_enabled` (0/1) nếu đã tắt khi vào game; null nếu không đổi. */
+    val wifiScanAlwaysEnabled: Int? = null,
+    /** Giá trị gốc `ble_scan_always_enabled` (0/1) nếu đã tắt khi vào game; null nếu không đổi. */
+    val bleScanAlwaysEnabled: Int? = null,
+    /** true = đã chuyển game sang `cmd game mode performance`, cần trả về `standard` khi thoát. */
+    val gameModeApplied: Boolean = false,
+    /** true = đã khóa tần số quét qua `min_refresh_rate` / `peak_refresh_rate`. */
+    val refreshRateApplied: Boolean = false,
+    /** Giá trị gốc `min_refresh_rate` ("" = chưa từng đặt, cần xóa khi khôi phục; null = không đụng). */
+    val origMinRefreshRate: String? = null,
+    /** Giá trị gốc `peak_refresh_rate` ("" = chưa từng đặt, cần xóa khi khôi phục; null = không đụng). */
+    val origPeakRefreshRate: String? = null
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION: Int = 1
+    }
+}

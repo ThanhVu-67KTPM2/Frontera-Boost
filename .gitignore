@@ -1,0 +1,36 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+app/build/
+captures/
+.cxx/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local environment & IDE
+local.properties
+.idea/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
+
+# Signing keys
+*.jks
+*.keystore
+
+# Local logs, scratch, demos & agent config
+*.log
+*.tmp
+logcat-*.txt
+ui*.xml
+build-device-verify.md
+demo.html
+design-demos/
+.relay-studio/
+.claude/
+.agents/
