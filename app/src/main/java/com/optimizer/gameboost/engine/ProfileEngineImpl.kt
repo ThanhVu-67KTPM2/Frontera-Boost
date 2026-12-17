@@ -7,7 +7,6 @@ import android.view.Display
 import com.optimizer.gameboost.data.AppSnapshot
 import com.optimizer.gameboost.data.GameProfilePreset
 import com.optimizer.gameboost.data.ProfileRepository
-import com.optimizer.gameboost.data.RefreshRateMode
 import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.data.Snapshot
 import com.optimizer.gameboost.shizuku.ShizukuShell
@@ -54,7 +53,8 @@ class ProfileEngineImpl(
     private val trackedGamesProvider: suspend () -> Set<String> = {
         val settings = SettingsStore(context.applicationContext)
         (SettingsStore.DEFAULT_GAMES.toSet() - settings.removedGamesFlow.first()) + settings.customGamesFlow.first()
-    }
+    },
+    private val isXiaomiProvider: () -> Boolean = { isXiaomiDevice() }
 ) : ProfileEngine {
 
     interface ShellGateway {
@@ -80,7 +80,13 @@ class ProfileEngineImpl(
         suspend fun setBleScanAlwaysEnabled(enabled: Boolean): Result<String> = Result.success("OK")
         suspend fun readRefreshRateSetting(key: String): Result<String> = Result.success("")
         suspend fun setRefreshRate(hz: Int): Result<String> = Result.success("OK")
+        suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean): Result<String> =
+            setRefreshRate(hz)
         suspend fun restoreRefreshRate(origMin: String?, origPeak: String?): Result<String> = Result.success("OK")
+        suspend fun restoreRefreshRate(origMin: String?, origPeak: String?, origUser: String?): Result<String> =
+            restoreRefreshRate(origMin, origPeak)
+        suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
+            Result.success("OK")
         suspend fun readDownscaleState(pkg: String): Result<String>
     }
 
@@ -90,13 +96,26 @@ class ProfileEngineImpl(
         private const val DOWNSCALE_RATIO = "0.8"
         private const val MAX_LOG_LINES = 200
         private const val SDK_S = 31
+        private const val SDK_TIRAMISU = 33
+
+        fun isXiaomiDevice(): Boolean = runCatching {
+            val brand = (Build.MANUFACTURER.orEmpty() + " " + Build.BRAND.orEmpty()).lowercase()
+            brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
+        }.getOrDefault(false)
 
         fun readSupportedRefreshRates(context: Context): List<Int> = runCatching {
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
             display?.supportedModes
-                ?.map { it.refreshRate.roundToInt() }
-                ?.filter { it > 0 }
+                ?.flatMap { mode ->
+                    buildList {
+                        add(mode.refreshRate.roundToInt())
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            mode.alternativeRefreshRates.forEach { add(it.roundToInt()) }
+                        }
+                    }
+                }
+                ?.filter { it in 30..240 }
                 ?.distinct()
                 ?.sorted()
                 ?.takeIf { it.isNotEmpty() }
@@ -122,6 +141,7 @@ class ProfileEngineImpl(
     private val _gameModeApplied = MutableStateFlow(false)
     private val _networkScanBlocked = MutableStateFlow(false)
     private val _refreshRateApplied = MutableStateFlow(false)
+    private val _fpsCapApplied = MutableStateFlow<Int?>(null)
     private val _ramTrimmedCount = MutableStateFlow(0)
 
     override val isGaming: StateFlow<Boolean> = _isGaming.asStateFlow()
@@ -133,6 +153,7 @@ class ProfileEngineImpl(
     val gameModeApplied: StateFlow<Boolean> = _gameModeApplied.asStateFlow()
     val networkScanBlocked: StateFlow<Boolean> = _networkScanBlocked.asStateFlow()
     val refreshRateApplied: StateFlow<Boolean> = _refreshRateApplied.asStateFlow()
+    val fpsCapApplied: StateFlow<Int?> = _fpsCapApplied.asStateFlow()
     val ramTrimmedCount: StateFlow<Int> = _ramTrimmedCount.asStateFlow()
 
     init {
@@ -238,13 +259,9 @@ class ProfileEngineImpl(
         } else {
             null
         }
-        val refreshMode = RefreshRateMode.fromId(preset.refreshRateMode)
         val supportedRates = runCatching { supportedRefreshRatesProvider() }.getOrDefault(listOf(60))
-        val targetRefreshHz: Int? = if (refreshMode != RefreshRateMode.DEFAULT && supportedRates.size > 1) {
-            if (refreshMode == RefreshRateMode.HZ_60) 60 else supportedRates.max()
-        } else {
-            null
-        }
+        val targetRefreshHz = GameProfilePreset.resolveRefreshRateHz(preset.refreshRateMode, supportedRates)
+        val isXiaomi = runCatching { isXiaomiProvider() }.getOrDefault(false)
         val readOrigMinRr: String? = if (targetRefreshHz != null) {
             withContext(Dispatchers.IO) { shell.readRefreshRateSetting("min_refresh_rate") }.getOrNull()
         } else {
@@ -252,6 +269,11 @@ class ProfileEngineImpl(
         }
         val readOrigPeakRr: String? = if (targetRefreshHz != null) {
             withContext(Dispatchers.IO) { shell.readRefreshRateSetting("peak_refresh_rate") }.getOrNull()
+        } else {
+            null
+        }
+        val readOrigUserRr: String? = if (targetRefreshHz != null && isXiaomi) {
+            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("user_refresh_rate") }.getOrNull()
         } else {
             null
         }
@@ -415,10 +437,29 @@ class ProfileEngineImpl(
         }
         _downscaleApplied.value = dsApplied
 
-        // 5b. Game Mode hiệu năng trên Android 12+ (cmd game mode performance).
+        // 5b. Game Mode hiệu năng trên Android 12+ và trần FPS qua game_overlay trên Android 13+.
         var gmApplied = false
+        var fpsCapResult: Int? = null
         val currentSdk = sdkIntProvider()
-        if (preset.performanceGameMode && currentSdk >= SDK_S) {
+        val targetFps = preset.targetFps?.takeIf { it in 30..240 }
+        if (applyDownscale && targetFps != null && currentSdk >= SDK_TIRAMISU) {
+            val effectiveRatio = if (ratio == "disable") null else ratio
+            snapshot = snapshot.copy(fpsCapApplied = true, gameModeApplied = true)
+            snapshots.save(snapshot)
+            val ovRes = withContext(Dispatchers.IO) {
+                shell.applyGameOverlay(gamePkg, effectiveRatio, targetFps, currentSdk)
+            }
+            if (ovRes.isSuccess) {
+                fpsCapResult = targetFps
+                gmApplied = true
+                log("OK: Khóa trần ${targetFps} FPS (game_overlay) + Game Mode cho $gamePkg")
+            } else {
+                snapshot = snapshot.copy(fpsCapApplied = false, gameModeApplied = false)
+                snapshots.save(snapshot)
+                log("Cảnh báo khóa ${targetFps} FPS $gamePkg: ${ovRes.exceptionOrNull()?.message}")
+            }
+        }
+        if (!gmApplied && preset.performanceGameMode && currentSdk >= SDK_S) {
             snapshot = snapshot.copy(gameModeApplied = true)
             snapshots.save(snapshot)
             val gmRes = withContext(Dispatchers.IO) { shell.setGameMode(gamePkg, "performance", currentSdk) }
@@ -432,17 +473,21 @@ class ProfileEngineImpl(
             }
         }
         _gameModeApplied.value = gmApplied
+        _fpsCapApplied.value = fpsCapResult
 
-        // 5c. Khóa tần số quét màn hình nếu máy hỗ trợ đa tần số (90/120Hz+) và preset chọn 60Hz/Max.
+        // 5c. Khóa tần số quét màn hình (hỗ trợ cả mức trung gian/tùy chỉnh như 90Hz và user_refresh_rate trên MIUI).
         var rrApplied = false
         if (targetRefreshHz != null) {
             snapshot = snapshot.copy(
                 refreshRateApplied = true,
                 origMinRefreshRate = readOrigMinRr,
-                origPeakRefreshRate = readOrigPeakRr
+                origPeakRefreshRate = readOrigPeakRr,
+                origUserRefreshRate = readOrigUserRr
             )
             snapshots.save(snapshot)
-            val rrRes = withContext(Dispatchers.IO) { shell.setRefreshRate(targetRefreshHz) }
+            val rrRes = withContext(Dispatchers.IO) {
+                shell.setRefreshRate(targetRefreshHz, includeUserRefreshRate = isXiaomi)
+            }
             if (rrRes.isSuccess) {
                 rrApplied = true
                 log("OK: Khóa tần số quét ${targetRefreshHz}Hz")
@@ -450,12 +495,13 @@ class ProfileEngineImpl(
                 snapshot = snapshot.copy(
                     refreshRateApplied = false,
                     origMinRefreshRate = null,
-                    origPeakRefreshRate = null
+                    origPeakRefreshRate = null,
+                    origUserRefreshRate = null
                 )
                 snapshots.save(snapshot)
                 log("Cảnh báo khóa tần số quét ${targetRefreshHz}Hz: ${rrRes.exceptionOrNull()?.message}")
             }
-        } else if (refreshMode != RefreshRateMode.DEFAULT) {
+        } else if (preset.refreshRateMode != GameProfilePreset.REFRESH_DEFAULT && supportedRates.size <= 1) {
             log("Bỏ qua khóa Hz: màn hình chỉ có 1 mức (${supportedRates.firstOrNull() ?: 60}Hz)")
         }
         _refreshRateApplied.value = rrApplied
@@ -495,6 +541,7 @@ class ProfileEngineImpl(
             if (gmApplied) append(" · Game Mode")
             if (wifiBlocked || bleBlocked) append(" · Chặn quét Wi-Fi/BLE")
             if (rrApplied) append(" · Khóa ${targetRefreshHz}Hz")
+            if (fpsCapResult != null) append(" · Trần ${fpsCapResult} FPS")
             if (clearedCount > 0) append(" · Xả RAM $clearedCount app")
         }
         log("Bật Gaming Profile cho $gamePkg$appliedSuffix")
@@ -526,6 +573,7 @@ class ProfileEngineImpl(
             _gameModeApplied.value = false
             _networkScanBlocked.value = false
             _refreshRateApplied.value = false
+            _fpsCapApplied.value = null
             _ramTrimmedCount.value = 0
             return@withLock Result.success(Unit)
         }
@@ -539,6 +587,24 @@ class ProfileEngineImpl(
             log("reset downscale ${snapshot.gamePkg}: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
         } else if (snapshot.downscaleApplied) {
             log("giữ nguyên downscale cho ${snapshot.gamePkg} để lần vào game sau có hiệu lực ngay")
+        }
+        val currentSdkRollback = sdkIntProvider()
+        if (snapshot.fpsCapApplied && currentSdkRollback >= SDK_TIRAMISU) {
+            if (!resetDownscale && snapshot.downscaleApplied) {
+                val keptRatio = runCatching { downscaleRatioProvider(snapshot.gamePkg) }.getOrNull()
+                    ?.trim()?.takeIf { it.isNotEmpty() && it != "disable" } ?: DOWNSCALE_RATIO
+                val r = withContext(Dispatchers.IO) {
+                    shell.applyGameOverlay(snapshot.gamePkg, keptRatio, null, currentSdkRollback)
+                }
+                if (r.isFailure) failures++
+                log("gỡ trần FPS (giữ downscale $keptRatio) cho ${snapshot.gamePkg}: ${if (r.isSuccess) "OK" else "LỖI"}")
+            } else if (!snapshot.downscaleApplied) {
+                val r = withContext(Dispatchers.IO) {
+                    shell.applyGameOverlay(snapshot.gamePkg, null, null, currentSdkRollback)
+                }
+                if (r.isFailure) failures++
+                log("gỡ trần FPS ${snapshot.gamePkg}: ${if (r.isSuccess) "OK" else "LỖI"}")
+            }
         }
         val origZen = snapshot.zenMode
         if (origZen != null) {
@@ -582,7 +648,11 @@ class ProfileEngineImpl(
         }
         if (snapshot.refreshRateApplied) {
             val r = withContext(Dispatchers.IO) {
-                shell.restoreRefreshRate(snapshot.origMinRefreshRate, snapshot.origPeakRefreshRate)
+                shell.restoreRefreshRate(
+                    snapshot.origMinRefreshRate,
+                    snapshot.origPeakRefreshRate,
+                    snapshot.origUserRefreshRate
+                )
             }
             if (r.isFailure) failures++
             log("khôi phục tần số quét màn hình: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
@@ -630,6 +700,7 @@ class ProfileEngineImpl(
         _gameModeApplied.value = false
         _networkScanBlocked.value = false
         _refreshRateApplied.value = false
+        _fpsCapApplied.value = null
         _ramTrimmedCount.value = 0
         log("Đã khôi phục xong và xóa Snapshot")
         Result.success(Unit)
@@ -779,8 +850,14 @@ private object ShizukuShellGateway : ProfileEngineImpl.ShellGateway {
         ShizukuShell.readRefreshRateSetting(key)
     override suspend fun setRefreshRate(hz: Int): Result<String> =
         ShizukuShell.setRefreshRate(hz)
+    override suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean): Result<String> =
+        ShizukuShell.setRefreshRate(hz, includeUserRefreshRate)
     override suspend fun restoreRefreshRate(origMin: String?, origPeak: String?): Result<String> =
         ShizukuShell.restoreRefreshRate(origMin, origPeak)
+    override suspend fun restoreRefreshRate(origMin: String?, origPeak: String?, origUser: String?): Result<String> =
+        ShizukuShell.restoreRefreshRate(origMin, origPeak, origUser)
+    override suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
+        ShizukuShell.applyGameOverlay(pkg, ratio, fps, sdkInt)
     override suspend fun readDownscaleState(pkg: String): Result<String> =
         ShizukuShell.readDownscaleState(pkg)
 }

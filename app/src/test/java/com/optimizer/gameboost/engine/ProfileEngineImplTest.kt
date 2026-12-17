@@ -81,6 +81,7 @@ class ProfileEngineImplTest {
         var bleScanState: Int? = null,
         var origMinRr: String = "",
         var origPeakRr: String = "",
+        var origUserRr: String = "",
         private val timeline: MutableList<String> = mutableListOf()
     ) : ProfileEngineImpl.ShellGateway {
         var readZenModeCalls = 0
@@ -92,7 +93,10 @@ class ProfileEngineImplTest {
         val wifiScanCalls = mutableListOf<Boolean>()
         val bleScanCalls = mutableListOf<Boolean>()
         val setRefreshRateCalls = mutableListOf<Int>()
+        val setUserRefreshRateIncluded = mutableListOf<Boolean>()
         val restoreRefreshRateCalls = mutableListOf<Pair<String?, String?>>()
+        val restoreUserRefreshRateCalls = mutableListOf<String?>()
+        val overlayCalls = mutableListOf<Triple<String?, Int?, Int>>()
         private val appliedDownscales = mutableMapOf<String, String>()
 
         override fun isAvailable(): Boolean = available
@@ -161,6 +165,7 @@ class ProfileEngineImplTest {
         override suspend fun readRefreshRateSetting(key: String): Result<String> = when (key) {
             "min_refresh_rate" -> Result.success(origMinRr)
             "peak_refresh_rate" -> Result.success(origPeakRr)
+            "user_refresh_rate" -> Result.success(origUserRr)
             else -> Result.success("")
         }
 
@@ -169,8 +174,23 @@ class ProfileEngineImplTest {
             return Result.success("OK")
         }
 
+        override suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean): Result<String> {
+            setUserRefreshRateIncluded += includeUserRefreshRate
+            return setRefreshRate(hz)
+        }
+
         override suspend fun restoreRefreshRate(origMin: String?, origPeak: String?): Result<String> {
             restoreRefreshRateCalls += (origMin to origPeak)
+            return Result.success("OK")
+        }
+
+        override suspend fun restoreRefreshRate(origMin: String?, origPeak: String?, origUser: String?): Result<String> {
+            restoreUserRefreshRateCalls += origUser
+            return restoreRefreshRate(origMin, origPeak)
+        }
+
+        override suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
+            overlayCalls += Triple(ratio, fps, sdkInt)
             return Result.success("OK")
         }
 
@@ -1208,5 +1228,73 @@ class ProfileEngineImplTest {
         assertNull(repo.snapshot)
         assertTrue(shell.downscaleCalls.isEmpty())
         assertFalse(engine.isGaming.value)
+    }
+
+    @Test
+    fun enterGame_custom90HzOn144HzXiaomiDeviceSetsAndRestoresUserRefreshRate(): Unit = runBlocking {
+        assertEquals(listOf(60, 90, 120, 144), GameProfilePreset.buildRefreshRateChoices(listOf(60, 120, 144)))
+        assertEquals(90, GameProfilePreset.resolveRefreshRateHz("90", listOf(60, 120, 144)))
+
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(origMinRr = "", origPeakRr = "144", origUserRr = "120")
+        val preset = GameProfilePreset(
+            dndEnabled = false,
+            clearBgRam = false,
+            blockNetworkScan = false,
+            performanceGameMode = false,
+            refreshRateMode = "90"
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            sdkIntProvider = { 33 },
+            presetProvider = { preset },
+            supportedRefreshRatesProvider = { listOf(60, 120, 144) },
+            isXiaomiProvider = { true }
+        )
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertTrue(engine.refreshRateApplied.value)
+        assertEquals(listOf(90), shell.setRefreshRateCalls)
+        assertEquals(listOf(true), shell.setUserRefreshRateIncluded)
+        assertEquals("120", repo.snapshot?.origUserRefreshRate)
+
+        assertTrue(engine.exitGame().isSuccess)
+        assertEquals(listOf("120"), shell.restoreUserRefreshRateCalls)
+    }
+
+    @Test
+    fun enterGame_android13TargetFpsAppliesOverlayAndCleansUpOnExit(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway()
+        val preset = GameProfilePreset(
+            dndEnabled = false,
+            clearBgRam = false,
+            blockNetworkScan = false,
+            performanceGameMode = true,
+            targetFps = 90
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            sdkIntProvider = { 33 },
+            downscaleRatioProvider = { "0.8" },
+            presetProvider = { preset }
+        )
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertEquals(90, engine.fpsCapApplied.value)
+        assertTrue(repo.snapshot?.fpsCapApplied == true)
+        assertEquals(listOf(Triple("0.8", 90, 33)), shell.overlayCalls)
+
+        assertTrue(engine.exitGame().isSuccess)
+        assertNull(engine.fpsCapApplied.value)
+        assertEquals(listOf(Triple("0.8", 90, 33), Triple("0.8", null, 33)), shell.overlayCalls)
     }
 }

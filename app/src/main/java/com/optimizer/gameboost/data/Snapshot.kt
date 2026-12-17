@@ -37,7 +37,11 @@ data class Snapshot(
     /** Giá trị gốc `min_refresh_rate` ("" = chưa từng đặt, cần xóa khi khôi phục; null = không đụng). */
     val origMinRefreshRate: String? = null,
     /** Giá trị gốc `peak_refresh_rate` ("" = chưa từng đặt, cần xóa khi khôi phục; null = không đụng). */
-    val origPeakRefreshRate: String? = null
+    val origPeakRefreshRate: String? = null,
+    /** Giá trị gốc `user_refresh_rate` trên MIUI/HyperOS ("" = xóa khi khôi phục; null = không đụng). */
+    val origUserRefreshRate: String? = null,
+    /** true = đã đặt trần FPS qua `game_overlay` trên Android 13+. */
+    val fpsCapApplied: Boolean = false
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION: Int = 1

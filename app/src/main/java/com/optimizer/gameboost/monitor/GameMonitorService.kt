@@ -37,7 +37,7 @@ class GameMonitorService : Service() {
     companion object {
         private const val CHANNEL_ID = GameBoostApp.MONITOR_CHANNEL_ID
         private const val NOTIF_ID = 1
-        private const val POLL_MS = 2500L
+        private const val POLL_MS = 4000L
         private const val ROLLBACK_TIMEOUT_MS = 5_000L
         const val ACTION_STOP = "com.optimizer.gameboost.monitor.ACTION_STOP"
 

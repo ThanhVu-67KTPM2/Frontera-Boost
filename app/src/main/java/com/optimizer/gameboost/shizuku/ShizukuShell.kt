@@ -67,7 +67,7 @@ object ShizukuShell {
     private val RATIO_REGEX = Regex("^(0\\.[1-9][0-9]?|1(\\.0+)?)$")
     private val VALID_BINARY_GLOBAL_KEYS = setOf("wifi_scan_always_enabled", "ble_scan_always_enabled")
     private val VALID_GAME_MODES = setOf("standard", "performance", "battery")
-    private val VALID_REFRESH_RATE_KEYS = setOf("min_refresh_rate", "peak_refresh_rate")
+    private val VALID_REFRESH_RATE_KEYS = setOf("min_refresh_rate", "peak_refresh_rate", "user_refresh_rate")
     private val REFRESH_RATE_VALUE_REGEX = Regex("^[0-9]{1,3}(\\.[0-9]{1,2})?$")
 
     fun isAvailable(): Boolean = try {
@@ -172,6 +172,31 @@ object ShizukuShell {
         val cmd = buildDowngradeCommand(pkg, ratio, sdkInt)
             ?: return Result.failure(IllegalArgumentException("Tham số không hợp lệ hoặc SDK không hỗ trợ"))
         return exec(cmd)
+    }
+
+    /** Dựng lệnh kết hợp downscale + trần FPS cho Android 13+ (`game_overlay`) để không ghi đè lẫn nhau. */
+    fun buildGameOverlayCommand(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): String? {
+        if (sdkInt < SDK_TIRAMISU) return null
+        if (!PKG_REGEX.matches(pkg)) return null
+        val effRatio = ratio?.trim()?.takeIf { it.isNotEmpty() && it != "disable" }
+        if (effRatio != null && !RATIO_REGEX.matches(effRatio)) return null
+        if (fps != null && fps !in 30..240) return null
+        if (effRatio == null && fps == null) {
+            return "device_config delete game_overlay $pkg; cmd game reset $pkg"
+        }
+        val attrs = buildList {
+            add("mode=2")
+            if (effRatio != null) add("downscaleFactor=$effRatio")
+            if (fps != null) add("fps=$fps")
+        }.joinToString(",")
+        return "device_config put game_overlay $pkg $attrs && cmd game mode performance $pkg"
+    }
+
+    suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
+        if (!isSafe(pkg)) return Result.failure(SecurityException("Blocked: $pkg không an toàn để chỉnh game_overlay"))
+        val cmd = buildGameOverlayCommand(pkg, ratio, fps, sdkInt)
+            ?: return Result.failure(IllegalArgumentException("Tham số game_overlay không hợp lệ hoặc SDK < 33"))
+        return exec(cmd).mapCatching { checkNoErrorOutput(it) }
     }
 
     suspend fun restrictBackground(pkg: String, forceStop: Boolean = false): Result<String> {
@@ -386,15 +411,22 @@ object ShizukuShell {
         return exec("settings get system $key").map { parseRefreshRateSetting(it) }
     }
 
-    suspend fun setRefreshRate(hz: Int): Result<String> {
+    suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean = false): Result<String> {
         val minCmd = buildSetRefreshRateCommand("min_refresh_rate", hz)
             ?: return Result.failure(IllegalArgumentException("Tần số quét không hợp lệ: $hz"))
         val peakCmd = buildSetRefreshRateCommand("peak_refresh_rate", hz)
             ?: return Result.failure(IllegalArgumentException("Tần số quét không hợp lệ: $hz"))
-        return exec("$minCmd && $peakCmd").mapCatching { checkNoErrorOutput(it) }
+        val cmds = buildList {
+            add(minCmd)
+            add(peakCmd)
+            if (includeUserRefreshRate) {
+                buildSetRefreshRateCommand("user_refresh_rate", hz)?.let { add(it) }
+            }
+        }
+        return exec(cmds.joinToString(" && ")).mapCatching { checkNoErrorOutput(it) }
     }
 
-    suspend fun restoreRefreshRate(origMin: String?, origPeak: String?): Result<String> {
+    suspend fun restoreRefreshRate(origMin: String?, origPeak: String?, origUser: String? = null): Result<String> {
         val cmds = buildList {
             if (origMin != null) {
                 buildRestoreRefreshRateCommand("min_refresh_rate", origMin)?.let { add(it) }
@@ -403,6 +435,10 @@ object ShizukuShell {
             if (origPeak != null) {
                 buildRestoreRefreshRateCommand("peak_refresh_rate", origPeak)?.let { add(it) }
                     ?: return Result.failure(IllegalArgumentException("Giá trị peak_refresh_rate gốc không hợp lệ: $origPeak"))
+            }
+            if (origUser != null) {
+                buildRestoreRefreshRateCommand("user_refresh_rate", origUser)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị user_refresh_rate gốc không hợp lệ: $origUser"))
             }
         }
         if (cmds.isEmpty()) return Result.success("OK")

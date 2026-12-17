@@ -325,6 +325,32 @@ class ShizukuShellTest {
             "settings put system peak_refresh_rate 120.0",
             ShizukuShell.buildRestoreRefreshRateCommand("peak_refresh_rate", "120.0")
         )
+        assertEquals(
+            "settings put system user_refresh_rate 144",
+            ShizukuShell.buildSetRefreshRateCommand("user_refresh_rate", 144)
+        )
+        assertEquals(
+            "settings delete system user_refresh_rate",
+            ShizukuShell.buildRestoreRefreshRateCommand("user_refresh_rate", "")
+        )
         assertNull(ShizukuShell.buildRestoreRefreshRateCommand("peak_refresh_rate", "120;id"))
+    }
+
+    @Test
+    fun gameOverlayCommand_buildsCombinedDownscaleAndFpsOnSdk33Plus() {
+        assertNull(ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", "0.8", 90, 32))
+        assertEquals(
+            "device_config put game_overlay com.dts.freefireth mode=2,downscaleFactor=0.8,fps=90 && cmd game mode performance com.dts.freefireth",
+            ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", "0.8", 90, 33)
+        )
+        assertEquals(
+            "device_config put game_overlay com.dts.freefireth mode=2,fps=60 && cmd game mode performance com.dts.freefireth",
+            ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", "disable", 60, 33)
+        )
+        assertEquals(
+            "device_config delete game_overlay com.dts.freefireth; cmd game reset com.dts.freefireth",
+            ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", null, null, 33)
+        )
+        assertNull(ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", "0.8", 999, 33))
     }
 }

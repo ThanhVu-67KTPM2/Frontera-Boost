@@ -1,12 +1,16 @@
 package com.optimizer.gameboost
 
 import android.app.AppOpsManager
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
+import android.util.LruCache
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,14 +39,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -58,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -127,9 +136,12 @@ class MainActivity : ComponentActivity() {
     private var customGames by mutableStateOf<Set<String>>(emptySet())
     private var removedGames by mutableStateOf<Set<String>>(emptySet())
     private var installedApps by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    private var appLabels by mutableStateOf<Map<String, String>>(emptyMap())
     private var showAppPicker by mutableStateOf(false)
     private var showBackgroundPicker by mutableStateOf(false)
+    private var showCustomHzDialog by mutableStateOf(false)
     private var loadingApps by mutableStateOf(false)
+    private val iconCache = LruCache<String, ImageBitmap>(24)
     private var dndEnabled by mutableStateOf(true)
     private var forceStopEnabled by mutableStateOf(true)
     private var autoDetectEnabled by mutableStateOf(false)
@@ -173,7 +185,6 @@ class MainActivity : ComponentActivity() {
         Shizuku.addRequestPermissionResultListener(permissionListener)
         refreshShizuku()
         refreshPermissions()
-        loadInstalledApps()
 
         lifecycleScope.launch { settings.selectedGameFlow.collect { selectedGame = it } }
         lifecycleScope.launch { settings.customGamesFlow.collect { customGames = it } }
@@ -254,9 +265,15 @@ class MainActivity : ComponentActivity() {
                         title = "Chọn ứng dụng để boost",
                         apps = installedApps.filter { (pkg, _) -> pkg !in customGames && (pkg in removedGames || GAME_OPTIONS.none { it.first == pkg }) },
                         loading = loadingApps,
-                        onDismiss = { showAppPicker = false },
-                        onSelect = { pkg ->
+                        onDismiss = {
                             showAppPicker = false
+                            installedApps = emptyList()
+                        },
+                        onSelect = { pkg ->
+                            val pickedLabel = installedApps.firstOrNull { it.first == pkg }?.second
+                            if (pickedLabel != null) appLabels = appLabels + (pkg to pickedLabel)
+                            showAppPicker = false
+                            installedApps = emptyList()
                             selectedGame = pkg
                             lifecycleScope.launch { settings.addCustomGame(pkg); refreshSystemState() }
                         }
@@ -268,14 +285,34 @@ class MainActivity : ComponentActivity() {
                         title = "Chọn ứng dụng nền",
                         apps = installedApps.filter { (pkg, _) -> pkg !in restrictedApps && pkg !in trackedGamePkgs },
                         loading = loadingApps,
-                        onDismiss = { showBackgroundPicker = false },
-                        onConfirm = { selectedPkgs ->
+                        onDismiss = {
                             showBackgroundPicker = false
+                            installedApps = emptyList()
+                        },
+                        onConfirm = { selectedPkgs ->
+                            val newLabels = installedApps.filter { it.first in selectedPkgs }.toMap()
+                            if (newLabels.isNotEmpty()) appLabels = appLabels + newLabels
+                            showBackgroundPicker = false
+                            installedApps = emptyList()
                             if (selectedPkgs.isNotEmpty()) {
                                 updateRestrictedApps(restrictedApps + selectedPkgs)
                             }
                         }
                     )
+                }
+                if (showCustomHzDialog && selectedGame.isNotBlank()) {
+                    CustomHzDialog(
+                        currentMode = gamePresets[selectedGame]?.refreshRateMode ?: GameProfilePreset.REFRESH_DEFAULT,
+                        supportedRates = supportedRefreshRates,
+                        onDismiss = { showCustomHzDialog = false },
+                        onConfirm = { hz ->
+                            showCustomHzDialog = false
+                            updatePreset(selectedGame) { it.copy(refreshRateMode = hz.toString()) }
+                        }
+                    )
+                }
+                LaunchedEffect(customGames, restrictedApps, selectedGame) {
+                    loadDisplayedAppLabels((customGames + restrictedApps + selectedGame).filter { it.isNotBlank() }.toSet())
                 }
                 Surface(Modifier.fillMaxSize(), color = colors.background) {
                     Column(
@@ -325,11 +362,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                     if (restrictedApps.isEmpty()) Text("Chưa có ứng dụng nền nào", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
                                     restrictedApps
-                                        .map { pkg ->
-                                            val label = installedApps.firstOrNull { it.first == pkg }?.second
-                                                ?: RESTRICTABLE_APPS.firstOrNull { it.first == pkg }?.second ?: pkg
-                                            pkg to label
-                                        }
+                                        .map { pkg -> pkg to resolveAppLabel(pkg) }
                                         .sortedBy { it.second.lowercase() }
                                         .forEach { (pkg, label) ->
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -350,8 +383,16 @@ class MainActivity : ComponentActivity() {
                                         Text(if (compiling) "Đang biên dịch…" else "Biên dịch an toàn (speed-profile)", color = crimsonText)
                                     }
                                     Text("Chỉ chạy khi pin trên 50% và nhiệt độ dưới 37°C.", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
+                                    val isXiaomiDevice = remember { ProfileEngineImpl.isXiaomiDevice() }
                                     OutlinedButton(onClick = ::runMiuiDiagnostics, enabled = shizukuReady && !diagnosing, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, crimsonBorder)) {
-                                        Text(if (diagnosing) "Đang kiểm tra…" else "Chẩn đoán MIUI", color = crimsonText)
+                                        Text(
+                                            when {
+                                                diagnosing -> "Đang kiểm tra…"
+                                                isXiaomiDevice -> "Chẩn đoán MIUI"
+                                                else -> "Chẩn đoán hệ thống (DND / AppOps)"
+                                            },
+                                            color = crimsonText
+                                        )
                                     }
                                     Text("DND hệ thống: ${realZenMode?.toString() ?: "chưa xác định"}", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
                                     miuiReport?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = crimsonText) }
@@ -434,7 +475,7 @@ class MainActivity : ComponentActivity() {
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                     val displayPkg = if (profileEnabled) (activeGame ?: selectedGame) else selectedGame
-                                    val displayName = (GAME_OPTIONS + installedApps).firstOrNull { it.first == displayPkg }?.second ?: displayPkg
+                                    val displayName = resolveAppLabel(displayPkg)
                                     Text(
                                         if (profileEnabled) "Đang áp dụng cho $displayName" else if (selectedGame.isBlank()) "Hãy thêm ứng dụng để boost" else "Đã chọn: $displayName",
                                         style = MaterialTheme.typography.bodyMedium,
@@ -477,7 +518,7 @@ class MainActivity : ComponentActivity() {
                                         border = BorderStroke(1.dp, crimsonBorder),
                                         modifier = Modifier.fillMaxWidth()
                                     ) { Text("＋  Thêm ứng dụng để boost", color = crimsonText) }
-                                    (GAME_OPTIONS.filter { it.first !in removedGames } + customGames.sorted().map { pkg -> pkg to (installedApps.firstOrNull { it.first == pkg }?.second ?: pkg) }).forEach { (pkg, label) ->
+                                    (GAME_OPTIONS.filter { it.first !in removedGames } + customGames.sorted().map { pkg -> pkg to resolveAppLabel(pkg) }).forEach { (pkg, label) ->
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                             FilterChip(
                                                 selected = selectedGame == pkg,
@@ -555,12 +596,16 @@ class MainActivity : ComponentActivity() {
                                         color = crimsonMuted
                                     )
                                     if (selectedGame.isNotBlank()) {
-                                        val selectedLabel = (GAME_OPTIONS + installedApps)
-                                            .firstOrNull { it.first == selectedGame }?.second ?: selectedGame
+                                        val selectedLabel = resolveAppLabel(selectedGame)
                                         val currentPreset = gamePresets[selectedGame] ?: GameProfilePreset()
                                         val effectiveDnd = currentPreset.dndEnabled ?: dndEnabled
-                                        val currentRefreshMode = RefreshRateMode.fromId(currentPreset.refreshRateMode)
+                                        val refreshChoices = remember(supportedRefreshRates) {
+                                            GameProfilePreset.buildRefreshRateChoices(supportedRefreshRates)
+                                        }
                                         val maxHz = supportedRefreshRates.maxOrNull() ?: 60
+                                        val customHzValue = GameProfilePreset.parseCustomHz(currentPreset.refreshRateMode)
+                                        val isCustomOutsideChoices = customHzValue != null && customHzValue !in refreshChoices
+                                        val isMultiHzDisplay = supportedRefreshRates.size > 1
 
                                         @Composable
                                         fun presetChip(
@@ -657,26 +702,81 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier.padding(top = 4.dp)
                                         )
                                         Row(
-                                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).height(IntrinsicSize.Min),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            listOf(
-                                                RefreshRateMode.DEFAULT to "Mặc định",
-                                                RefreshRateMode.HZ_60 to "60Hz",
-                                                RefreshRateMode.MAX to "Max ${maxHz}Hz"
-                                            ).forEach { (mode, modeLabel) ->
+                                            presetChip(
+                                                label = "Mặc định",
+                                                selected = currentPreset.refreshRateMode == GameProfilePreset.REFRESH_DEFAULT,
+                                                modifier = Modifier.widthIn(min = 78.dp)
+                                            ) {
+                                                updatePreset(selectedGame) { it.copy(refreshRateMode = GameProfilePreset.REFRESH_DEFAULT) }
+                                            }
+                                            refreshChoices.forEach { hz ->
+                                                val isMaxMatch = currentPreset.refreshRateMode == GameProfilePreset.REFRESH_MAX && hz == maxHz
+                                                val selectedHz = currentPreset.refreshRateMode == hz.toString() || isMaxMatch
                                                 presetChip(
-                                                    label = modeLabel,
-                                                    selected = currentRefreshMode == mode,
-                                                    modifier = Modifier.weight(1f)
+                                                    label = "${hz}Hz",
+                                                    selected = selectedHz,
+                                                    enabled = isMultiHzDisplay || hz == maxHz,
+                                                    modifier = Modifier.widthIn(min = 66.dp)
                                                 ) {
-                                                    updatePreset(selectedGame) { it.copy(refreshRateMode = mode.id) }
+                                                    updatePreset(selectedGame) { it.copy(refreshRateMode = hz.toString()) }
+                                                }
+                                            }
+                                            if (isMultiHzDisplay) {
+                                                presetChip(
+                                                    label = if (isCustomOutsideChoices) "Tùy chỉnh (${customHzValue}Hz)" else "Tùy chỉnh",
+                                                    selected = isCustomOutsideChoices,
+                                                    modifier = Modifier.widthIn(min = 84.dp)
+                                                ) {
+                                                    showCustomHzDialog = true
                                                 }
                                             }
                                         }
                                         Text(
-                                            if (supportedRefreshRates.size <= 1) "Màn hình máy này chỉ hỗ trợ ${maxHz}Hz (tự áp dụng trên máy 90/120Hz+)"
-                                            else "Hỗ trợ: ${supportedRefreshRates.joinToString(" / ") { "${it}Hz" }}",
+                                            if (!isMultiHzDisplay) "Màn hình máy này chỉ hỗ trợ ${maxHz}Hz (tự mở rộng đủ mức Hz trên máy 90/120/144Hz+)"
+                                            else "Màn hình hỗ trợ: ${supportedRefreshRates.joinToString(" / ") { "${it}Hz" }} (mức tùy chỉnh như 90Hz áp dụng nếu tấm nền hỗ trợ)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = crimsonMuted
+                                        )
+                                        val fpsSdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                                        val fpsChoices = remember(maxHz) {
+                                            GameProfilePreset.FPS_OPTIONS.filter { it <= maxHz.coerceAtLeast(60) }
+                                        }
+                                        Text(
+                                            "TRẦN FPS (ANDROID 13+)",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = crimsonBright,
+                                            modifier = Modifier.padding(top = 4.dp)
+                                        )
+                                        Row(
+                                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).height(IntrinsicSize.Min),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            presetChip(
+                                                label = "Mặc định",
+                                                selected = currentPreset.targetFps == null,
+                                                enabled = fpsSdkSupported,
+                                                modifier = Modifier.widthIn(min = 78.dp)
+                                            ) {
+                                                updatePreset(selectedGame) { it.copy(targetFps = null) }
+                                            }
+                                            fpsChoices.forEach { fps ->
+                                                presetChip(
+                                                    label = "$fps FPS",
+                                                    selected = currentPreset.targetFps == fps,
+                                                    enabled = fpsSdkSupported,
+                                                    modifier = Modifier.widthIn(min = 66.dp)
+                                                ) {
+                                                    updatePreset(selectedGame) { it.copy(targetFps = fps) }
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            if (!fpsSdkSupported) "Trần FPS riêng cần Android 13+ (Android 12 giới hạn theo Hz màn hình)"
+                                            else "Giới hạn trần FPS hệ thống qua game_overlay (không vượt mức game hỗ trợ)",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = crimsonMuted
                                         )
@@ -691,6 +791,35 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    private fun resolveAppLabel(pkg: String): String {
+        if (pkg.isBlank()) return ""
+        return appLabels[pkg]
+            ?: GAME_OPTIONS.firstOrNull { it.first == pkg }?.second
+            ?: RESTRICTABLE_APPS.firstOrNull { it.first == pkg }?.second
+            ?: pkg
+    }
+
+    private suspend fun loadDisplayedAppLabels(pkgs: Set<String>) {
+        val missing = pkgs.filter { pkg ->
+            pkg.isNotBlank() &&
+                pkg !in appLabels &&
+                GAME_OPTIONS.none { it.first == pkg } &&
+                RESTRICTABLE_APPS.none { it.first == pkg }
+        }
+        if (missing.isEmpty()) return
+        val resolved = withContext(Dispatchers.IO) {
+            missing.mapNotNull { pkg ->
+                runCatching {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    pkg to packageManager.getApplicationLabel(info).toString()
+                }.getOrNull()
+            }.toMap()
+        }
+        if (resolved.isNotEmpty()) {
+            appLabels = appLabels + resolved
         }
     }
 
@@ -850,21 +979,82 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun CustomHzDialog(
+        currentMode: String,
+        supportedRates: List<Int>,
+        onDismiss: () -> Unit,
+        onConfirm: (Int) -> Unit
+    ) {
+        val minHz = supportedRates.minOrNull() ?: 60
+        val maxHz = supportedRates.maxOrNull() ?: 144
+        var input by androidx.compose.runtime.saveable.rememberSaveable {
+            mutableStateOf(GameProfilePreset.parseCustomHz(currentMode)?.toString() ?: "90")
+        }
+        val parsed = input.trim().toIntOrNull()
+        val valid = parsed != null && parsed in 30..240
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Tùy chỉnh tần số quét (Hz)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Nhập mức Hz (30–240), ví dụ 90Hz. Tấm nền máy hỗ trợ: ${supportedRates.joinToString(", ") { "${it}Hz" }} (khoảng $minHz–${maxHz}Hz).",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { s -> input = s.filter { it.isDigit() }.take(3) },
+                        label = { Text("Tần số quét (Hz)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("Hủy") } },
+            confirmButton = {
+                Button(enabled = valid, onClick = { parsed?.let(onConfirm) }) {
+                    Text("Áp dụng")
+                }
+            }
+        )
+    }
+
+    @Composable
     private fun AppIcon(packageName: String, modifier: Modifier = Modifier) {
-        val icon by androidx.compose.runtime.produceState<android.graphics.drawable.Drawable?>(initialValue = null, key1 = packageName) {
-            value = withContext(Dispatchers.IO) {
-                try {
-                    packageManager.getApplicationIcon(packageName)
-                } catch (_: PackageManager.NameNotFoundException) {
-                    packageManager.defaultActivityIcon
+        val icon by androidx.compose.runtime.produceState<ImageBitmap?>(
+            initialValue = iconCache.get(packageName),
+            key1 = packageName
+        ) {
+            if (value == null) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val drawable = try {
+                            packageManager.getApplicationIcon(packageName)
+                        } catch (_: PackageManager.NameNotFoundException) {
+                            packageManager.defaultActivityIcon
+                        }
+                        val size = 96
+                        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        drawable.setBounds(0, 0, size, size)
+                        drawable.draw(canvas)
+                        bmp.asImageBitmap().also { iconCache.put(packageName, it) }
+                    }.getOrNull()
                 }
             }
         }
-        androidx.compose.ui.viewinterop.AndroidView(
-            factory = { context -> android.widget.ImageView(context) },
-            modifier = modifier,
-            update = { it.setImageDrawable(icon) }
-        )
+        val currentIcon = icon
+        if (currentIcon != null) {
+            Image(
+                bitmap = currentIcon,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = modifier
+            )
+        } else {
+            Box(modifier)
+        }
     }
 
     @Composable
@@ -1071,8 +1261,9 @@ class MainActivity : ComponentActivity() {
                     throw ce
                 } catch (_: Throwable) {
                 }
-                val gameLabel = (GAME_OPTIONS + installedApps).firstOrNull { it.first == gamePkg }?.second ?: gamePkg
+                val gameLabel = resolveAppLabel(gamePkg)
                 val launchRes = launchGame(gamePkg)
+                val appliedFps = engine.fpsCapApplied.value
                 status = "Đã bật Gaming Profile" +
                     (if (engine.downscaleApplied.value) " · Downscale $scale" else if (downscaleSupported) " (downscale chưa được hệ thống xác nhận)" else " (SDK này không hỗ trợ downscale; chỉ siết nền)") +
                     (if (engine.dndApplied.value) " · DND bật" else "") +
@@ -1080,9 +1271,14 @@ class MainActivity : ComponentActivity() {
                     (if (engine.gameModeApplied.value) " · Game Mode" else "") +
                     (if (engine.networkScanBlocked.value) " · Chặn quét Wi-Fi/BLE" else "") +
                     (if (engine.refreshRateApplied.value) " · Khóa Hz" else "") +
+                    (if (appliedFps != null) " · Trần ${appliedFps} FPS" else "") +
                     (if (engine.ramTrimmedCount.value > 0) " · Xả RAM ${engine.ramTrimmedCount.value} app" else "") +
                     (if (!usageGranted) " · Cấp Usage Access để tự tắt khi thoát game" else if (!monitorOk) " · Theo dõi nền tạm tắt" else "") +
                     (if (launchRes.isSuccess) " · Đã mở $gameLabel" else " · Không mở được $gameLabel: ${launchRes.exceptionOrNull()?.message}")
+                if (launchRes.isSuccess) {
+                    // Đóng UI sau khi đã mở game để giải phóng bộ nhớ Compose & GPU/EGL trong lúc chơi.
+                    finish()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -1140,12 +1336,18 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val r = MiuiDiagnostics.diagnose(game)
-                miuiReport = listOf(
-                    "MIUIOP 10021 (Tự khởi chạy): ${fmtDiag(r.appOp10021)}",
-                    "MIUIOP 10008 (Pop-up nền): ${fmtDiag(r.appOp10008)}",
-                    "zen_mode: ${fmtDiag(r.zenMode)}",
-                    "ACCESS_NOTIFICATION_POLICY: ${fmtDiag(r.notificationPolicyPermission)}"
-                ).joinToString("\n")
+                val isXiaomi = ProfileEngineImpl.isXiaomiDevice()
+                miuiReport = buildList {
+                    if (isXiaomi) {
+                        add("MIUIOP 10021 (Tự khởi chạy): ${fmtDiag(r.appOp10021)}")
+                        add("MIUIOP 10008 (Pop-up nền): ${fmtDiag(r.appOp10008)}")
+                    } else {
+                        if (r.appOp10021.isKnown) add("AppOp 10021: ${fmtDiag(r.appOp10021)}")
+                        if (r.appOp10008.isKnown) add("AppOp 10008: ${fmtDiag(r.appOp10008)}")
+                    }
+                    add("zen_mode: ${fmtDiag(r.zenMode)}")
+                    add("ACCESS_NOTIFICATION_POLICY: ${fmtDiag(r.notificationPolicyPermission)}")
+                }.joinToString("\n")
                 refreshSystemState()
             } catch (t: Throwable) {
                 miuiReport = "Chẩn đoán thất bại: ${t.message}"
@@ -1276,7 +1478,19 @@ class MainActivity : ComponentActivity() {
         return GfxInfoParser.parseJankPercent(out)?.let { "%.1f%%".format(it) } ?: "—"
     }
 
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            iconCache.evictAll()
+            if (!showAppPicker && !showBackgroundPicker) {
+                installedApps = emptyList()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        iconCache.evictAll()
         Shizuku.removeRequestPermissionResultListener(permissionListener)
         super.onDestroy()
     }
