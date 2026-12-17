@@ -1,5 +1,7 @@
 package com.optimizer.gameboost.shizuku
 
+import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +45,54 @@ object ShizukuShell {
         "com.xiaomi.xmsf",
         "com.xiaomi.joyose",
         "com.zing.zalo",
-        "com.facebook.orca"
+        "com.facebook.orca",
+        // Liên lạc, trình quay số, đồng hồ, lịch, bàn phím và các provider hệ thống lõi
+        "com.android.contacts",
+        "com.google.android.contacts",
+        "com.miui.contacts",
+        "com.android.dialer",
+        "com.google.android.dialer",
+        "com.android.incallui",
+        "com.android.mms",
+        "com.miui.mms",
+        "com.google.android.apps.messaging",
+        "com.android.telecom",
+        "com.android.server.telecom",
+        "com.android.providers.contacts",
+        "com.android.providers.telephony",
+        "com.android.providers.media",
+        "com.android.providers.downloads",
+        "com.android.keychain",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.android.deskclock",
+        "com.google.android.deskclock",
+        "com.miui.deskclock",
+        "com.android.calendar",
+        "com.google.android.calendar",
+        "com.google.android.inputmethod.latin"
+    )
+
+    /** Các package ngân hàng / ví điện tử / VNeID xác minh có tên không chứa từ khóa thông thường. */
+    val SENSITIVE_PACKAGES: Set<String> = setOf(
+        "com.mbmobile",
+        "com.vcb",
+        "com.bplus.vtpay",
+        "com.vnid",
+        "vn.com.techcombank.bb.app",
+        "com.vnpay.bidv",
+        "com.vietinbank.ipay",
+        "com.vnpay.agribank3g",
+        "com.vnpay.vpbankonline",
+        "com.tpb.mb.gprsandroid",
+        "com.sacombank.ewallet",
+        "com.hdbank.retail.mb",
+        "com.ocb.omni",
+        "com.msb.mobile",
+        "vn.com.seabank.mb1",
+        "com.mservice.momotransfer",
+        "vn.com.vng.zalopay",
+        "com.viettel.viettelpay"
     )
 
     /**
@@ -147,10 +196,45 @@ object ShizukuShell {
         if (PROTECTED_PACKAGES.any { it.equals(pkg, ignoreCase = true) }) return false
         // Chặn cả package con của các package bảo vệ (ví dụ com.miui.home.xxx)
         if (PROTECTED_PACKAGES.any { lower.startsWith("${it.lowercase()}.") }) return false
+        if (SENSITIVE_PACKAGES.any { lower == it || lower.startsWith("$it.") }) return false
         if (SENSITIVE_KEYWORDS.any { lower.contains(it) }) return false
         val segments = lower.split('.')
         if (segments.any { it in SENSITIVE_SEGMENTS }) return false
         return true
+    }
+
+    /** Chặn thêm các service hệ thống bền vững (`FLAG_PERSISTENT`), nhưng giữ app cài sẵn thông thường (YouTube, Chrome...) để siết RAM. */
+    fun isSafeWithFlags(pkg: String, appFlags: Int): Boolean =
+        isSafe(pkg) && (appFlags and ApplicationInfo.FLAG_PERSISTENT) == 0
+
+    /** Tìm package đang giữ vai trò Launcher mặc định (`CATEGORY_HOME`). */
+    fun resolveHomeLauncherPackage(packageManager: PackageManager?): String? {
+        if (packageManager == null) return null
+        return runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            @Suppress("DEPRECATION")
+            val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            resolved?.activityInfo?.packageName?.takeIf { PKG_REGEX.matches(it) && it != "android" }
+        }.getOrNull()
+    }
+
+    /** Kiểm tra đồng bộ cả chính sách tên/package, launcher HOME và metadata thực tế từ PackageManager. */
+    fun isSafeToRestrict(pkg: String, packageManager: PackageManager?): Boolean {
+        if (!isSafe(pkg)) return false
+        if (packageManager == null) return true
+        val homePkg = resolveHomeLauncherPackage(packageManager)
+        if (homePkg != null && (pkg.equals(homePkg, ignoreCase = true) || pkg.lowercase().startsWith("${homePkg.lowercase()}."))) {
+            return false
+        }
+        return try {
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            isSafeWithFlags(pkg, info.flags)
+        } catch (_: PackageManager.NameNotFoundException) {
+            true
+        } catch (_: Throwable) {
+            // Lỗi bất thường từ PackageManager -> không siết mù khi không xác minh được metadata.
+            false
+        }
     }
 
     /** Dựng lệnh downscale theo SDK. ratio: "disable" hoặc số trong (0.1..1.0]. */
@@ -271,7 +355,8 @@ object ShizukuShell {
         if (component != null) {
             if (!COMPONENT_REGEX.matches(component)) return null
             if (component.substringBefore('/') != pkg) return null
-            return "am start -n $component"
+            // Quote dấu nháy đơn để `sh -c` không bung ký tự `$` trong tên class lồng nhau.
+            return "am start -n '$component'"
         }
         return "monkey -p $pkg -c android.intent.category.LAUNCHER 1"
     }
@@ -289,8 +374,8 @@ object ShizukuShell {
 
     // ---- DND (zen_mode) ----
 
-    /** Chỉ chấp nhận 0 (tắt) hoặc 1 (ưu tiên / bật DND). */
-    fun isValidZenMode(mode: Int): Boolean = mode == 0 || mode == 1
+    /** Chấp nhận 0..3 để khôi phục chính xác chế độ DND gốc; khi vào Gaming luôn dùng 1 (priority). */
+    fun isValidZenMode(mode: Int): Boolean = mode in 0..3
 
     /** Parse output của `settings get global zen_mode`; null nếu không hợp lệ (vd "null"). */
     fun parseZenMode(output: String): Int? {
@@ -304,11 +389,13 @@ object ShizukuShell {
 
     /**
      * Dựng lệnh `cmd notification set_dnd`.
-     * Phải dùng `priority` (zen_mode=1) thay vì `on` (alias của `none` / zen_mode=2, tắt luôn âm thanh game & media).
+     * Vào Gaming luôn dùng `priority` (1) để không tắt tiếng game; khôi phục hỗ trợ đủ `off`/`priority`/`none`/`alarms`.
      */
     fun buildZenModeCommand(mode: Int): String? = when (mode) {
         0 -> "cmd notification set_dnd off"
         1 -> "cmd notification set_dnd priority"
+        2 -> "cmd notification set_dnd none"
+        3 -> "cmd notification set_dnd alarms"
         else -> null
     }
 
@@ -382,10 +469,14 @@ object ShizukuShell {
 
     // ---- Refresh rate lock (min_refresh_rate / peak_refresh_rate) ----
 
-    fun parseRefreshRateSetting(output: String): String {
+    /**
+     * Trả "" nếu key chưa được đặt ("null"/rỗng), trả số hợp lệ nếu có, và trả null nếu output bất thường
+     * (tránh hiểu nhầm output lỗi thành key chưa tồn tại rồi settings delete khi rollback).
+     */
+    fun parseRefreshRateSetting(output: String): String? {
         val raw = output.trim().lines().firstOrNull()?.trim().orEmpty()
         if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return ""
-        return if (REFRESH_RATE_VALUE_REGEX.matches(raw)) raw else ""
+        return if (REFRESH_RATE_VALUE_REGEX.matches(raw)) raw else null
     }
 
     fun buildSetRefreshRateCommand(key: String, hz: Int): String? {
@@ -408,7 +499,10 @@ object ShizukuShell {
         if (key !in VALID_REFRESH_RATE_KEYS) {
             return Result.failure(IllegalArgumentException("Key tần số quét không hợp lệ: $key"))
         }
-        return exec("settings get system $key").map { parseRefreshRateSetting(it) }
+        return exec("settings get system $key").mapCatching { out ->
+            parseRefreshRateSetting(out)
+                ?: throw IllegalStateException("Output $key không hợp lệ: '$out'")
+        }
     }
 
     suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean = false): Result<String> {

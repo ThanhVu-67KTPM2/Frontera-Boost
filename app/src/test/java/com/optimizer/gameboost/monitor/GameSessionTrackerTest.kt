@@ -282,12 +282,26 @@ class GameSessionTrackerTest {
             )
         )
 
-        // Screen back on -> enters secondGamePkg
+        // Screen back on with null event -> must NOT enter from stale event
         assertEquals(
-            MonitorAction.EnterGame(secondGamePkg),
+            MonitorAction.None,
             tracker.evaluate(
                 nowMs = 2_000L,
                 foregroundPkg = null,
+                isInteractive = true,
+                autoDetectEnabled = true,
+                isGaming = false,
+                activeGame = null,
+                trackedGames = trackedGames
+            )
+        )
+
+        // Fresh foreground event when interactive -> enters secondGamePkg
+        assertEquals(
+            MonitorAction.EnterGame(secondGamePkg),
+            tracker.evaluate(
+                nowMs = 2_500L,
+                foregroundPkg = secondGamePkg,
                 isInteractive = true,
                 autoDetectEnabled = true,
                 isGaming = false,
@@ -343,6 +357,76 @@ class GameSessionTrackerTest {
             tracker.evaluate(
                 nowMs = 65_000L,
                 foregroundPkg = null,
+                isInteractive = true,
+                autoDetectEnabled = true,
+                isGaming = false,
+                activeGame = null,
+                trackedGames = trackedGames
+            )
+        )
+    }
+
+    @Test
+    fun screenOffExit_thenWakeWithNoForegroundEvent_doesNotReEnterGame() {
+        val tracker = GameSessionTracker()
+
+        tracker.evaluate(
+            nowMs = 1_000L,
+            foregroundPkg = gamePkg,
+            isInteractive = true,
+            autoDetectEnabled = true,
+            isGaming = true,
+            activeGame = gamePkg,
+            trackedGames = trackedGames
+        )
+
+        // Screen off for 60s -> exits boost
+        assertEquals(
+            MonitorAction.None,
+            tracker.evaluate(
+                nowMs = 2_000L,
+                foregroundPkg = null,
+                isInteractive = false,
+                autoDetectEnabled = true,
+                isGaming = true,
+                activeGame = gamePkg,
+                trackedGames = trackedGames
+            )
+        )
+        assertEquals(
+            MonitorAction.ExitGame,
+            tracker.evaluate(
+                nowMs = 62_000L,
+                foregroundPkg = null,
+                isInteractive = false,
+                autoDetectEnabled = true,
+                isGaming = true,
+                activeGame = gamePkg,
+                trackedGames = trackedGames
+            )
+        )
+        tracker.onSessionExited()
+
+        // Screen wakes with null foreground event (e.g., lock screen or revoked permission) -> must NOT re-enter
+        assertEquals(
+            MonitorAction.None,
+            tracker.evaluate(
+                nowMs = 65_000L,
+                foregroundPkg = null,
+                isInteractive = true,
+                autoDetectEnabled = true,
+                isGaming = false,
+                activeGame = null,
+                trackedGames = trackedGames
+            )
+        )
+
+        // Legitimate fresh game foreground event -> enters game
+        assertEquals(
+            MonitorAction.EnterGame(gamePkg),
+            tracker.evaluate(
+                nowMs = 68_000L,
+                foregroundPkg = gamePkg,
                 isInteractive = true,
                 autoDetectEnabled = true,
                 isGaming = false,

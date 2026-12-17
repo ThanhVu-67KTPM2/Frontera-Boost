@@ -1,5 +1,6 @@
 package com.optimizer.gameboost.shizuku
 
+import android.content.pm.ApplicationInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -42,6 +43,25 @@ class ShizukuShellTest {
         assertFalse(ShizukuShell.isSafe("com.acme.vnid.app"))
         assertFalse(ShizukuShell.isSafe("com.zing.zalo"))
         assertFalse(ShizukuShell.isSafe("com.facebook.orca"))
+        // Opaque core & finance/wallet identifiers must also be blocked
+        assertFalse(ShizukuShell.isSafe("com.android.contacts"))
+        assertFalse(ShizukuShell.isSafe("com.google.android.contacts"))
+        assertFalse(ShizukuShell.isSafe("com.mbmobile"))
+        assertFalse(ShizukuShell.isSafe("com.VCB"))
+        assertFalse(ShizukuShell.isSafe("com.bplus.vtpay"))
+        assertFalse(ShizukuShell.isSafe("com.vnid"))
+    }
+
+    @Test
+    fun isSafeWithFlags_blocksPersistentButAllowsPreinstalledUserApps() {
+        assertFalse(ShizukuShell.isSafeWithFlags("com.example.core", ApplicationInfo.FLAG_PERSISTENT))
+        assertTrue(ShizukuShell.isSafeWithFlags("com.google.android.youtube", ApplicationInfo.FLAG_SYSTEM))
+        assertTrue(
+            ShizukuShell.isSafeWithFlags(
+                "com.android.chrome",
+                ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+            )
+        )
     }
 
     @Test
@@ -144,7 +164,9 @@ class ShizukuShellTest {
     fun zenMode_validation() {
         assertTrue(ShizukuShell.isValidZenMode(0))
         assertTrue(ShizukuShell.isValidZenMode(1))
-        assertFalse(ShizukuShell.isValidZenMode(2))
+        assertTrue(ShizukuShell.isValidZenMode(2))
+        assertTrue(ShizukuShell.isValidZenMode(3))
+        assertFalse(ShizukuShell.isValidZenMode(4))
         assertFalse(ShizukuShell.isValidZenMode(-1))
     }
 
@@ -166,16 +188,17 @@ class ShizukuShellTest {
 
     @Test
     fun zenMode_commandsRejectInvalidMode() = runBlocking {
-        val result = ShizukuShell.setZenMode(2)
-
-        assertTrue(result.isFailure)
+        assertTrue(ShizukuShell.setZenMode(4).isFailure)
+        assertTrue(ShizukuShell.setZenMode(-1).isFailure)
     }
 
     @Test
-    fun zenMode_buildCommandUsesPriorityNotOn() {
-        assertEquals("cmd notification set_dnd priority", ShizukuShell.buildZenModeCommand(1))
+    fun zenMode_buildCommandUsesExactModes() {
         assertEquals("cmd notification set_dnd off", ShizukuShell.buildZenModeCommand(0))
-        assertNull(ShizukuShell.buildZenModeCommand(2))
+        assertEquals("cmd notification set_dnd priority", ShizukuShell.buildZenModeCommand(1))
+        assertEquals("cmd notification set_dnd none", ShizukuShell.buildZenModeCommand(2))
+        assertEquals("cmd notification set_dnd alarms", ShizukuShell.buildZenModeCommand(3))
+        assertNull(ShizukuShell.buildZenModeCommand(4))
         assertNull(ShizukuShell.buildZenModeCommand(-1))
     }
 
@@ -222,12 +245,16 @@ class ShizukuShellTest {
     @Test
     fun buildLaunchCommand_usesAmStartWhenComponentValid() {
         assertEquals(
-            "am start -n com.dts.freefireth/.FFMainActivity",
+            "am start -n 'com.dts.freefireth/.FFMainActivity'",
             ShizukuShell.buildLaunchCommand("com.dts.freefireth", "com.dts.freefireth/.FFMainActivity")
         )
         assertEquals(
-            "am start -n com.nexon.bluearchive/com.nexon.bluearchive.MainActivity",
+            "am start -n 'com.nexon.bluearchive/com.nexon.bluearchive.MainActivity'",
             ShizukuShell.buildLaunchCommand("com.nexon.bluearchive", "com.nexon.bluearchive/com.nexon.bluearchive.MainActivity")
+        )
+        assertEquals(
+            "am start -n 'com.example.app/.Outer\$Inner'",
+            ShizukuShell.buildLaunchCommand("com.example.app", "com.example.app/.Outer\$Inner")
         )
     }
 
@@ -305,6 +332,8 @@ class ShizukuShellTest {
         assertEquals("", ShizukuShell.parseRefreshRateSetting(""))
         assertEquals("120.0", ShizukuShell.parseRefreshRateSetting("120.0\n"))
         assertEquals("60", ShizukuShell.parseRefreshRateSetting("60"))
+        assertNull(ShizukuShell.parseRefreshRateSetting("error"))
+        assertNull(ShizukuShell.parseRefreshRateSetting("Setting not found"))
 
         assertEquals(
             "settings put system min_refresh_rate 60",

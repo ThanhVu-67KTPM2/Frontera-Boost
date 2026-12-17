@@ -50,7 +50,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -84,7 +87,6 @@ import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.data.ProfileRepositoryImpl
 import com.optimizer.gameboost.data.profileDataStore
 import kotlinx.coroutines.flow.map
-import com.optimizer.gameboost.engine.GfxInfoParser
 import com.optimizer.gameboost.engine.ProfileEngineImpl
 import com.optimizer.gameboost.engine.Telemetry
 import com.optimizer.gameboost.engine.TelemetryProviderImpl
@@ -784,7 +786,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Metric("RAM khả dụng", ram, Modifier.weight(1f))
-                                    Metric("Khung hình khựng", jankyFrames, Modifier.weight(1f))
+                                    Metric("Khựng (tích lũy)", jankyFrames, Modifier.weight(1f))
                                 }
                             }
                         }
@@ -851,7 +853,7 @@ class MainActivity : ComponentActivity() {
                     packageManager.queryIntentActivities(intent, 0)
                         .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
                         .distinctBy { it.first }
-                        .filter { (pkg, _) -> pkg != packageName && ShizukuShell.isSafe(pkg) }
+                        .filter { (pkg, _) -> pkg != packageName && ShizukuShell.isSafeToRestrict(pkg, packageManager) }
                         .sortedBy { it.second.lowercase() }
                 }
             } finally {
@@ -1165,13 +1167,27 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun SettingSwitch(title: String, detail: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .toggleable(
+                    value = checked,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                ),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
             Column(Modifier.weight(1f).padding(end = 12.dp)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
                 Text(detail, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
             }
-            Switch(checked = checked, onCheckedChange = onCheckedChange)
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.clearAndSetSemantics { }
+            )
         }
     }
 
@@ -1462,20 +1478,11 @@ class MainActivity : ComponentActivity() {
         ramUsedPercent = if (t.totalRamMb > 0) (((t.totalRamMb - t.availRamMb).coerceIn(0, t.totalRamMb) * 100) / t.totalRamMb).toInt() else null
         ramUsedDetail = if (t.totalRamMb > 0) "%.1f / %.1f GB".format((t.totalRamMb - t.availRamMb).coerceAtLeast(0) / 1024f, t.totalRamMb / 1024f) else "—"
         val providerJank = t.jankPercent
-        if (providerJank != null) {
-            jankyFrames = "%.1f%%".format(providerJank)
+        jankyFrames = if (providerJank != null) {
+            "%.1f%%".format(providerJank)
         } else {
-            jankyFrames = readJankyFrames()
+            "—"
         }
-    }
-
-    /** Janky frames thật từ `dumpsys gfxinfo` qua Shizuku (GfxInfoParser); không có dữ liệu thì hiển thị "—". */
-    private suspend fun readJankyFrames(): String {
-        if (!shizukuReady) return "Cần Shizuku"
-        val game = selectedGame
-        if (!ShizukuShell.isSafe(game)) return "—"
-        val out = ShizukuShell.exec("dumpsys gfxinfo $game").getOrNull() ?: return "—"
-        return GfxInfoParser.parseJankPercent(out)?.let { "%.1f%%".format(it) } ?: "—"
     }
 
     @Suppress("OVERRIDE_DEPRECATION")

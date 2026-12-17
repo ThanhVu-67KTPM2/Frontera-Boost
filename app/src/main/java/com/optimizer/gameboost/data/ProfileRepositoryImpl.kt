@@ -37,27 +37,33 @@ class ProfileRepositoryImpl(private val context: Context) : ProfileRepository {
         context.profileDataStore.edit { it[RESTRICT_KEY] = packages }
     }
 
-    override suspend fun loadSnapshot(): Snapshot? {
+    override suspend fun loadSnapshot(): Snapshot? = when (val res = loadSnapshotResult()) {
+        is SnapshotLoadResult.Loaded -> res.snapshot
+        SnapshotLoadResult.Missing, is SnapshotLoadResult.Corrupted -> null
+    }
+
+    override suspend fun loadSnapshotResult(): SnapshotLoadResult {
         val raw = try {
             context.profileDataStore.data.first()[SNAPSHOT_KEY]
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            runCatching { Log.w(TAG, "Không đọc được DataStore snapshot: ${t.message}", t) }
-            return null
-        } ?: return null
+            val msg = t.message ?: t.javaClass.simpleName
+            runCatching { Log.w(TAG, "Không đọc được DataStore snapshot: $msg", t) }
+            return SnapshotLoadResult.Corrupted(msg)
+        } ?: return SnapshotLoadResult.Missing
 
         return try {
-            json.decodeFromString(Snapshot.serializer(), raw)
+            SnapshotLoadResult.Loaded(json.decodeFromString(Snapshot.serializer(), raw))
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            // Không xóa raw: giữ nguyên dữ liệu gốc để chẩn đoán/khôi phục. Snapshot sẽ được ghi đè
-            // ở lần saveSnapshot kế tiếp nên không gây kẹt vĩnh viễn.
+            // Không xóa raw tự động: giữ nguyên dữ liệu gốc để chẩn đoán hoặc để người dùng bấm Khôi phục dọn an toàn.
+            val msg = t.message ?: t.javaClass.simpleName
             runCatching {
-                Log.w(TAG, "Snapshot hỏng hoặc sai schema (rawLength=${raw.length}), giữ nguyên dữ liệu: ${t.message}", t)
+                Log.w(TAG, "Snapshot hỏng hoặc sai schema (rawLength=${raw.length}), giữ nguyên dữ liệu: $msg", t)
             }
-            null
+            SnapshotLoadResult.Corrupted(msg)
         }
     }
 

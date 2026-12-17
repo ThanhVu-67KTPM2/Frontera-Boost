@@ -18,10 +18,11 @@
      - **Chặn quét Wi-Fi / BLE nền:** Tạm tắt `wifi_scan_always_enabled` và `ble_scan_always_enabled` để giảm spike ping.
      - **Xả RAM nền có chọn lọc:** Đóng hẳn (`am force-stop`) hoặc xả RAM nhẹ (`am kill` + `am send-trim-memory COMPLETE`) cho các app nền do người dùng chọn.
      - **Game Mode hiệu năng (Android 12+):** `cmd game mode performance <pkg>` và trả về `standard` khi thoát.
-     - **DND + Chặn thông báo nổi:** Bật `zen_mode=1` (giữ `allowMedia=true` không mất tiếng game) và tắt `heads_up_notifications_enabled`.
-     - **Khóa tần số quét màn hình:** Chọn `Mặc định` / `60Hz` / `Max Hz` (tự động nhận diện `Display.supportedModes`, bỏ qua an toàn trên màn hình 60Hz đơn tần số).
+     - **DND + Chặn thông báo nổi:** Bật `cmd notification set_dnd priority` (`zen_mode=1` — thường giữ nguyên âm thanh media/game trên Android/MIUI, không tự đọc/ép `NotificationManager.Policy`) và tắt `heads_up_notifications_enabled`.
+     - **Khóa tần số quét màn hình:** Chọn `Mặc định` / `60Hz` / `90Hz` / `120Hz` / `144Hz` / `Tùy chỉnh` (tự nhận diện `Display.supportedModes` + `user_refresh_rate` trên MIUI/HyperOS, bỏ qua trên màn 60Hz).
+     - **Trần FPS (Android 13+):** Đặt giới hạn FPS hệ thống qua `game_overlay` (`30 / 45 / 60 / 90 / 120 FPS`).
 2. **Tự nhận diện & Tự tắt sau 60 giây (`GameMonitorService`):**
-   - Dùng `ForegroundService` + `UsageStatsManager.queryEvents()` (poll mỗi 2.5s).
+   - Dùng `ForegroundService` + `UsageStatsManager.queryEvents()` (poll mỗi 4 giây).
    - Tự khôi phục DND, pop-up, quét Wi-Fi/BLE, tần số quét và app nền sau 60 giây rời game, tắt màn hình hoặc không vào game — vẫn giữ downscale cố định cho lần chơi sau.
 3. **Snapshot & Khôi phục nguyên bản (1-Tap Rollback):**
    - Lưu nguyên trạng `appops`, `standby-bucket`, `zen_mode`, `heads_up_notifications_enabled`, `wifi_scan_always_enabled`, `ble_scan_always_enabled`, `min_refresh_rate` / `peak_refresh_rate` vào DataStore **trước** khi thay đổi.

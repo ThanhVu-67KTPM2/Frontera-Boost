@@ -9,6 +9,7 @@ import com.optimizer.gameboost.data.GameProfilePreset
 import com.optimizer.gameboost.data.ProfileRepository
 import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.data.Snapshot
+import com.optimizer.gameboost.data.SnapshotLoadResult
 import com.optimizer.gameboost.shizuku.ShizukuShell
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -160,9 +161,15 @@ class ProfileEngineImpl(
         // Nếu app bị kill giữa chừng khi đang Gaming, khôi phục DND/app nền theo Snapshot nhưng vẫn giữ downscale cố định.
         scope.launch {
             try {
-                if (snapshots.load() != null) {
-                    log("Phát hiện Snapshot dở từ lần trước, tự khôi phục (giữ downscale cố định)...")
-                    exitGame()
+                when (val initSnap = snapshots.loadResult()) {
+                    is SnapshotLoadResult.Loaded -> {
+                        log("Phát hiện Snapshot dở từ lần trước, tự khôi phục (giữ downscale cố định)...")
+                        exitGame()
+                    }
+                    is SnapshotLoadResult.Corrupted -> {
+                        log("Cảnh báo: phát hiện Snapshot bị hỏng (${initSnap.reason}); bấm Khôi phục nguyên bản để dọn an toàn")
+                    }
+                    SnapshotLoadResult.Missing -> Unit
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -175,6 +182,15 @@ class ProfileEngineImpl(
     override suspend fun enterGame(gamePkg: String, applyDownscale: Boolean): Result<Unit> = mutex.withLock {
         try {
         if (_isGaming.value) return@withLock Result.failure(IllegalStateException("Đang ở chế độ Gaming"))
+        when (val existingSnap = snapshots.loadResult()) {
+            is SnapshotLoadResult.Loaded -> {
+                return@withLock Result.failure(IllegalStateException("Còn Snapshot chưa khôi phục từ phiên trước; hãy khôi phục trước khi bật phiên mới"))
+            }
+            is SnapshotLoadResult.Corrupted -> {
+                return@withLock Result.failure(IllegalStateException("Snapshot cũ đang bị lỗi (${existingSnap.reason}); hãy bấm Khôi phục nguyên bản để dọn an toàn trước khi bật phiên mới"))
+            }
+            SnapshotLoadResult.Missing -> Unit
+        }
         if (gamePkg.isBlank()) return@withLock Result.failure(IllegalArgumentException("Thiếu tên package game"))
         if (!ShizukuShell.isSafe(gamePkg)) {
             return@withLock Result.failure(SecurityException("Package game không an toàn hoặc không hợp lệ: $gamePkg"))
@@ -186,10 +202,11 @@ class ProfileEngineImpl(
             return@withLock Result.failure(SecurityException("Chưa được cấp quyền Shizuku"))
         }
 
-        // 1. Chọn danh sách app bị siết: giữ package qua isSafe và loại bỏ toàn bộ game đang theo dõi + chính game hiện tại.
+        // 1. Chọn danh sách app bị siết: kiểm tra đồng bộ qua isSafeToRestrict (kể cả FLAG_PERSISTENT) và loại bỏ toàn bộ game.
         val trackedGames = runCatching { trackedGamesProvider() }.getOrDefault(emptySet())
+        val pm = runCatching { context.packageManager }.getOrNull()
         val candidates = repo.restrictList().first()
-            .filter { it != gamePkg && it !in trackedGames && ShizukuShell.isSafe(it) }
+            .filter { it != gamePkg && it !in trackedGames && ShizukuShell.isSafeToRestrict(it, pm) }
             .sorted()
         val pmAvailable = if (candidates.isNotEmpty()) isPmAvailable() else false
         val targets = if (pmAvailable) {
@@ -221,6 +238,10 @@ class ProfileEngineImpl(
             }
             val mode = appOpsRes.getOrNull()?.let(::parseAppOpMode) ?: "default"
             val bucket = bucketRes.getOrNull()?.let(::parseBucket) ?: "active"
+            if (bucket == "exempted" || bucket == "never") {
+                log("Giữ nguyên $pkg ở bucket $bucket (Android không cho shell đặt lại bucket đặc biệt này)")
+                return@mapNotNull null
+            }
             if (mode == "ignore" && (bucket == "rare" || bucket == "restricted")) {
                 alreadyRestricted.add(pkg)
                 log("Giữ nguyên cấu hình siết sẵn của $pkg (không ghi đè khi khôi phục)")
@@ -262,21 +283,28 @@ class ProfileEngineImpl(
         val supportedRates = runCatching { supportedRefreshRatesProvider() }.getOrDefault(listOf(60))
         val targetRefreshHz = GameProfilePreset.resolveRefreshRateHz(preset.refreshRateMode, supportedRates)
         val isXiaomi = runCatching { isXiaomiProvider() }.getOrDefault(false)
-        val readOrigMinRr: String? = if (targetRefreshHz != null) {
-            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("min_refresh_rate") }.getOrNull()
+        val minRrRes: Result<String>? = if (targetRefreshHz != null) {
+            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("min_refresh_rate") }
         } else {
             null
         }
-        val readOrigPeakRr: String? = if (targetRefreshHz != null) {
-            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("peak_refresh_rate") }.getOrNull()
+        val peakRrRes: Result<String>? = if (targetRefreshHz != null) {
+            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("peak_refresh_rate") }
         } else {
             null
         }
-        val readOrigUserRr: String? = if (targetRefreshHz != null && isXiaomi) {
-            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("user_refresh_rate") }.getOrNull()
+        val userRrRes: Result<String>? = if (targetRefreshHz != null && isXiaomi) {
+            withContext(Dispatchers.IO) { shell.readRefreshRateSetting("user_refresh_rate") }
         } else {
             null
         }
+        val canChangeRefreshRate = targetRefreshHz != null &&
+            minRrRes?.isSuccess == true &&
+            peakRrRes?.isSuccess == true &&
+            (!isXiaomi || userRrRes?.isSuccess == true)
+        val readOrigMinRr: String? = if (canChangeRefreshRate) minRrRes?.getOrNull() else null
+        val readOrigPeakRr: String? = if (canChangeRefreshRate) peakRrRes?.getOrNull() else null
+        val readOrigUserRr: String? = if (canChangeRefreshRate && isXiaomi) userRrRes?.getOrNull() else null
 
         // 3. Ghi Snapshot TRƯỚC khi đổi bất cứ thứ gì. Các cờ applied được cập nhật theo kết quả thật.
         var snapshot = Snapshot(
@@ -293,53 +321,53 @@ class ProfileEngineImpl(
         snapshots.save(snapshot)
         log("Đã lưu Snapshot gốc (${originals.size} app, zen_mode gốc=${originalZenMode ?: "không rõ"}, heads_up gốc=${originalHeadsUp ?: "không rõ"}) trước khi thay đổi")
 
-        // 4. Bật DND ưu tiên + tắt pop-up thông báo nổi (heads_up=0) nếu SettingsStore.dndEnabled bật.
+        // 4. Bật DND ưu tiên + tắt pop-up thông báo nổi CHỈ khi đã đọc được giá trị gốc hợp lệ.
         var dndOk = false
         var headsUpOk = false
         if (dndEnabled) {
-            val dndRes = withContext(Dispatchers.IO) { shell.setZenMode(1) }
-            // Thiết kế readZenMode(): tối đa 2 lần trong enterGame — (1) đọc giá trị gốc ở bước 2,
-            // (2) xác minh một lần sau khi setZenMode(1) thành công. Không đọc lại giá trị gốc.
-            // snapshot.zenMode CHỈ được ghi khi đọc gốc thành công VÀ setZenMode(1) thành công,
-            // để rollbackAll() không bao giờ setZenMode(0) khi app chưa từng bật DND.
-            if (dndRes.isFailure && snapshot.zenMode != null) {
-                snapshot = snapshot.copy(zenMode = null)
-                snapshots.save(snapshot)
-            }
-            if (dndRes.isSuccess) {
-                val verify = withContext(Dispatchers.IO) { shell.readZenMode() }
-                val actual = verify.getOrNull()
-                if (actual != null && actual != 0) {
-                    dndOk = true
-                    // Không đọc được gốc nhưng app đã thật sự bật DND → ghi zenMode=0 để rollback tắt DND.
-                    if (snapshot.zenMode == null) {
-                        snapshot = snapshot.copy(zenMode = 0)
-                        snapshots.save(snapshot)
-                    }
-                    log("OK: DND bật (zen_mode thật=$actual, gốc=${originalZenMode ?: "không rõ → không khôi phục"})")
-                } else {
-                    val detail = actual?.toString() ?: "lỗi đọc: ${verify.exceptionOrNull()?.message}"
-                    log("Cảnh báo DND: lệnh chạy OK nhưng zen_mode chưa đổi ($detail) — có thể bị MIUI chặn")
-                }
-            } else {
-                log("LỖI bật DND: ${dndRes.exceptionOrNull()?.message}")
-            }
-
-            // Chặn triệt để thông báo nổi (pop-up banner như MB Bank/chat) trên Android/MIUI mà không tắt tiếng game.
-            val huRes = withContext(Dispatchers.IO) { shell.setHeadsUpEnabled(false) }
-            if (huRes.isSuccess) {
-                headsUpOk = true
-                if (snapshot.headsUpEnabled == null) {
-                    snapshot = snapshot.copy(headsUpEnabled = 1)
+            if (originalZenMode == null) {
+                if (snapshot.zenMode != null) {
+                    snapshot = snapshot.copy(zenMode = null)
                     snapshots.save(snapshot)
                 }
-                log("OK: Đã chặn thông báo nổi (heads_up=0, gốc=${originalHeadsUp ?: 1})")
+                log("Bỏ qua bật DND: không đọc được zen_mode gốc nên giữ nguyên hiện trạng")
             } else {
+                val dndRes = withContext(Dispatchers.IO) { shell.setZenMode(1) }
+                if (dndRes.isFailure) {
+                    snapshot = snapshot.copy(zenMode = null)
+                    snapshots.save(snapshot)
+                    log("LỖI bật DND: ${dndRes.exceptionOrNull()?.message}")
+                } else {
+                    val verify = withContext(Dispatchers.IO) { shell.readZenMode() }
+                    val actual = verify.getOrNull()
+                    if (actual == 1) {
+                        dndOk = true
+                        log("OK: DND bật (zen_mode thật=$actual, gốc=$originalZenMode)")
+                    } else if (actual != null && actual != 0) {
+                        log("Cảnh báo DND: hệ thống đặt zen_mode=$actual (mạnh hơn priority=1, gốc=$originalZenMode)")
+                    } else {
+                        val detail = actual?.toString() ?: "lỗi đọc: ${verify.exceptionOrNull()?.message}"
+                        log("Cảnh báo DND: lệnh chạy OK nhưng zen_mode chưa đổi ($detail) — có thể bị MIUI chặn")
+                    }
+                }
+            }
+
+            if (originalHeadsUp == null) {
                 if (snapshot.headsUpEnabled != null) {
                     snapshot = snapshot.copy(headsUpEnabled = null)
                     snapshots.save(snapshot)
                 }
-                log("Cảnh báo chặn thông báo nổi: ${huRes.exceptionOrNull()?.message}")
+                log("Bỏ qua chặn thông báo nổi: không đọc được heads_up gốc nên giữ nguyên hiện trạng")
+            } else {
+                val huRes = withContext(Dispatchers.IO) { shell.setHeadsUpEnabled(false) }
+                if (huRes.isSuccess) {
+                    headsUpOk = true
+                    log("OK: Đã chặn thông báo nổi (heads_up=0, gốc=$originalHeadsUp)")
+                } else {
+                    snapshot = snapshot.copy(headsUpEnabled = null)
+                    snapshots.save(snapshot)
+                    log("Cảnh báo chặn thông báo nổi: ${huRes.exceptionOrNull()?.message}")
+                }
             }
         } else {
             log("Bỏ qua DND & chặn thông báo nổi (tắt trong cài đặt)")
@@ -413,11 +441,24 @@ class ProfileEngineImpl(
                 // Khi thoát phiên bình thường (exitGame), downscale được GIỮ NGUYÊN để lần mở game kế tiếp ăn đúng tỉ lệ.
                 snapshot = snapshot.copy(downscaleApplied = true)
                 snapshots.save(snapshot)
-                val ds = withContext(Dispatchers.IO) { shell.downscale(gamePkg, ratio, sdkIntProvider()) }
+                val sdkForDownscale = sdkIntProvider()
+                val ds = withContext(Dispatchers.IO) { shell.downscale(gamePkg, ratio, sdkForDownscale) }
                 if (ds.isFailure) {
-                    snapshot = snapshot.copy(downscaleApplied = false)
-                    snapshots.save(snapshot)
-                    log("LỖI downscale $gamePkg: ${ds.exceptionOrNull()?.message}")
+                    if (sdkForDownscale >= SDK_TIRAMISU) {
+                        // Android 13+ chạy lệnh ghép `device_config put && cmd game mode`; chỉ bỏ cờ khi xác nhận NOT_APPLIED.
+                        val afterState = withContext(Dispatchers.IO) { shell.readDownscaleState(gamePkg) }.getOrNull()
+                        if (afterState == "NOT_APPLIED") {
+                            snapshot = snapshot.copy(downscaleApplied = false)
+                            snapshots.save(snapshot)
+                            log("LỖI downscale $gamePkg: ${ds.exceptionOrNull()?.message}")
+                        } else {
+                            log("Cảnh báo downscale $gamePkg lỗi một phần (${afterState ?: "UNKNOWN"}): giữ cờ khôi phục để dọn dẹp")
+                        }
+                    } else {
+                        snapshot = snapshot.copy(downscaleApplied = false)
+                        snapshots.save(snapshot)
+                        log("LỖI downscale $gamePkg: ${ds.exceptionOrNull()?.message}")
+                    }
                 } else {
                     val stateRes = withContext(Dispatchers.IO) { shell.readDownscaleState(gamePkg) }
                     val state = stateRes.getOrNull()
@@ -444,7 +485,7 @@ class ProfileEngineImpl(
         val targetFps = preset.targetFps?.takeIf { it in 30..240 }
         if (applyDownscale && targetFps != null && currentSdk >= SDK_TIRAMISU) {
             val effectiveRatio = if (ratio == "disable") null else ratio
-            snapshot = snapshot.copy(fpsCapApplied = true, gameModeApplied = true)
+            snapshot = snapshot.copy(fpsCapApplied = true)
             snapshots.save(snapshot)
             val ovRes = withContext(Dispatchers.IO) {
                 shell.applyGameOverlay(gamePkg, effectiveRatio, targetFps, currentSdk)
@@ -452,11 +493,12 @@ class ProfileEngineImpl(
             if (ovRes.isSuccess) {
                 fpsCapResult = targetFps
                 gmApplied = true
+                snapshot = snapshot.copy(gameModeApplied = true)
+                snapshots.save(snapshot)
                 log("OK: Khóa trần ${targetFps} FPS (game_overlay) + Game Mode cho $gamePkg")
             } else {
-                snapshot = snapshot.copy(fpsCapApplied = false, gameModeApplied = false)
-                snapshots.save(snapshot)
-                log("Cảnh báo khóa ${targetFps} FPS $gamePkg: ${ovRes.exceptionOrNull()?.message}")
+                // Giữ fpsCapApplied để rollback dọn game_overlay nếu ghi một phần, nhưng không đánh dấu gameModeApplied khi Game Mode chưa đổi.
+                log("Cảnh báo khóa ${targetFps} FPS $gamePkg (giữ cờ rollback overlay): ${ovRes.exceptionOrNull()?.message}")
             }
         }
         if (!gmApplied && preset.performanceGameMode && currentSdk >= SDK_S) {
@@ -475,9 +517,9 @@ class ProfileEngineImpl(
         _gameModeApplied.value = gmApplied
         _fpsCapApplied.value = fpsCapResult
 
-        // 5c. Khóa tần số quét màn hình (hỗ trợ cả mức trung gian/tùy chỉnh như 90Hz và user_refresh_rate trên MIUI).
+        // 5c. Khóa tần số quét màn hình chỉ khi đọc đủ giá trị gốc (hỗ trợ cả mức trung gian/tùy chỉnh và user_refresh_rate trên MIUI).
         var rrApplied = false
-        if (targetRefreshHz != null) {
+        if (targetRefreshHz != null && canChangeRefreshRate) {
             snapshot = snapshot.copy(
                 refreshRateApplied = true,
                 origMinRefreshRate = readOrigMinRr,
@@ -492,15 +534,11 @@ class ProfileEngineImpl(
                 rrApplied = true
                 log("OK: Khóa tần số quét ${targetRefreshHz}Hz")
             } else {
-                snapshot = snapshot.copy(
-                    refreshRateApplied = false,
-                    origMinRefreshRate = null,
-                    origPeakRefreshRate = null,
-                    origUserRefreshRate = null
-                )
-                snapshots.save(snapshot)
-                log("Cảnh báo khóa tần số quét ${targetRefreshHz}Hz: ${rrRes.exceptionOrNull()?.message}")
+                // Giữ nguyên refreshRateApplied = true + giá trị gốc vì chuỗi `&&` có thể đã ghi xong min_refresh_rate trước khi key sau lỗi.
+                log("Cảnh báo khóa tần số quét ${targetRefreshHz}Hz (giữ cờ rollback): ${rrRes.exceptionOrNull()?.message}")
             }
+        } else if (targetRefreshHz != null) {
+            log("Bỏ qua khóa ${targetRefreshHz}Hz: không đọc được tần số quét gốc nên giữ nguyên hiện trạng")
         } else if (preset.refreshRateMode != GameProfilePreset.REFRESH_DEFAULT && supportedRates.size <= 1) {
             log("Bỏ qua khóa Hz: màn hình chỉ có 1 mức (${supportedRates.firstOrNull() ?: 60}Hz)")
         }
@@ -562,20 +600,41 @@ class ProfileEngineImpl(
 
     private suspend fun rollbackInternal(resetDownscale: Boolean): Result<Unit> = mutex.withLock {
         try {
-        val snapshot = snapshots.load()
-        if (snapshot == null) {
-            // Idempotent: không có gì để khôi phục.
-            _isGaming.value = false
-            _activeGame.value = null
-            _dndApplied.value = false
-            _headsUpBlocked.value = false
-            _downscaleApplied.value = false
-            _gameModeApplied.value = false
-            _networkScanBlocked.value = false
-            _refreshRateApplied.value = false
-            _fpsCapApplied.value = null
-            _ramTrimmedCount.value = 0
-            return@withLock Result.success(Unit)
+        val snapshot = when (val loadRes = snapshots.loadResult()) {
+            is SnapshotLoadResult.Loaded -> loadRes.snapshot
+            SnapshotLoadResult.Missing -> {
+                // Idempotent: không có gì để khôi phục.
+                _isGaming.value = false
+                _activeGame.value = null
+                _dndApplied.value = false
+                _headsUpBlocked.value = false
+                _downscaleApplied.value = false
+                _gameModeApplied.value = false
+                _networkScanBlocked.value = false
+                _refreshRateApplied.value = false
+                _fpsCapApplied.value = null
+                _ramTrimmedCount.value = 0
+                return@withLock Result.success(Unit)
+            }
+            is SnapshotLoadResult.Corrupted -> {
+                if (!resetDownscale) {
+                    log("Snapshot bị lỗi (${loadRes.reason}), giữ nguyên để người dùng xử lý qua Khôi phục nguyên bản")
+                    return@withLock Result.failure(IllegalStateException("Snapshot bị lỗi: ${loadRes.reason}"))
+                }
+                snapshots.clear()
+                _isGaming.value = false
+                _activeGame.value = null
+                _dndApplied.value = false
+                _headsUpBlocked.value = false
+                _downscaleApplied.value = false
+                _gameModeApplied.value = false
+                _networkScanBlocked.value = false
+                _refreshRateApplied.value = false
+                _fpsCapApplied.value = null
+                _ramTrimmedCount.value = 0
+                log("Đã dọn Snapshot bị hỏng theo yêu cầu Khôi phục nguyên bản (${loadRes.reason})")
+                return@withLock Result.success(Unit)
+            }
         }
 
         var failures = 0
@@ -609,9 +668,8 @@ class ProfileEngineImpl(
         val origZen = snapshot.zenMode
         if (origZen != null) {
             val r = withContext(Dispatchers.IO) {
-                // MIUI bỏ qua `settings put global zen_mode`; 1..3 đều là DND bật → dùng set_dnd priority.
                 if (origZen in 0..3) {
-                    shell.setZenMode(if (origZen == 0) 0 else 1)
+                    shell.setZenMode(origZen)
                 } else {
                     Result.failure(IllegalArgumentException("zenMode gốc không hợp lệ: $origZen"))
                 }

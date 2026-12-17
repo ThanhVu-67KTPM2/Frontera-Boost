@@ -74,14 +74,15 @@ class GameSessionTracker {
 
         onSessionExited()
 
-        if (autoDetectEnabled && isInteractive && effectiveFg != null && effectiveFg in trackedGames) {
-            return MonitorAction.EnterGame(effectiveFg)
+        if (autoDetectEnabled && isInteractive && foregroundPkg != null && foregroundPkg in trackedGames) {
+            return MonitorAction.EnterGame(foregroundPkg)
         }
 
         return MonitorAction.None
     }
 
     fun onSessionExited() {
+        lastForegroundPkg = null
         trackedSessionActive = false
         trackedActiveGame = null
         sessionStartMs = null

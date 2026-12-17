@@ -4,7 +4,8 @@ package com.optimizer.gameboost.engine
 object GfxInfoParser {
     private val JANKY = Regex("""Janky frames:\s*\d+\s*\(([\d.]+)%\)""")
 
-    /** Trả về phần trăm Janky frames, hoặc null nếu output không có dữ liệu. */
+    /** Trả về phần trăm Janky frames hợp lệ trong [0..100], hoặc null nếu output thiếu/lỗi. */
     fun parseJankPercent(output: String): Float? =
         JANKY.find(output)?.groupValues?.get(1)?.toFloatOrNull()
+            ?.takeIf { it.isFinite() && it in 0f..100f }
 }

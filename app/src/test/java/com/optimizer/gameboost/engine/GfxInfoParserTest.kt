@@ -40,5 +40,8 @@ class GfxInfoParserTest {
         assertNull(GfxInfoParser.parseJankPercent("Total frames rendered: 500"))
         assertNull(GfxInfoParser.parseJankPercent("Janky frames: 10 (abc%)"))
         assertNull(GfxInfoParser.parseJankPercent("Janky frames: 10 (--%)"))
+        assertNull(GfxInfoParser.parseJankPercent("Janky frames: 10 (105.0%)"))
+        assertNull(GfxInfoParser.parseJankPercent("Janky frames: 10 (-1.5%)"))
+        assertNull(GfxInfoParser.parseJankPercent("Janky frames: 10 (9999999999999999999999999999999999999999%)"))
     }
 }

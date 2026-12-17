@@ -8,6 +8,7 @@ import com.optimizer.gameboost.data.ProfileRepository
 import com.optimizer.gameboost.data.RefreshRateMode
 import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.data.Snapshot
+import com.optimizer.gameboost.data.SnapshotLoadResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,6 +45,7 @@ class ProfileEngineImplTest {
     ) : ProfileRepository {
         private val restrictFlow = MutableStateFlow(initialRestrictList)
         var snapshot: Snapshot? = initialSnapshot
+        var corruptedReason: String? = null
         val savedSnapshots = mutableListOf<Snapshot>()
         var clearCalls = 0
 
@@ -55,6 +57,11 @@ class ProfileEngineImplTest {
 
         override suspend fun loadSnapshot(): Snapshot? = snapshot
 
+        override suspend fun loadSnapshotResult(): SnapshotLoadResult {
+            corruptedReason?.let { return SnapshotLoadResult.Corrupted(it) }
+            return super.loadSnapshotResult()
+        }
+
         override suspend fun saveSnapshot(snapshot: Snapshot) {
             this.snapshot = snapshot
             savedSnapshots += snapshot
@@ -64,6 +71,7 @@ class ProfileEngineImplTest {
         override suspend fun clearSnapshot() {
             clearCalls++
             snapshot = null
+            corruptedReason = null
         }
     }
 
@@ -73,6 +81,10 @@ class ProfileEngineImplTest {
         var zenMode: Int = 0,
         var readZenModeHandler: (() -> Result<Int>)? = null,
         var setZenModeHandler: ((Int) -> Result<String>)? = null,
+        var readHeadsUpHandler: (() -> Result<Int>)? = null,
+        var readRefreshRateHandler: ((String) -> Result<String>)? = null,
+        var setRefreshRateHandler: ((Int) -> Result<String>)? = null,
+        var overlayHandler: ((String, String?, Int?, Int) -> Result<String>)? = null,
         var downscaleHandler: (String, String, Int) -> Result<String> = { _, _, _ -> Result.success("OK") },
         var downscaleStateHandler: ((String) -> Result<String>)? = null,
         var restrictHandler: (String) -> Result<String> = { Result.success("OK") },
@@ -133,6 +145,9 @@ class ProfileEngineImplTest {
             return result
         }
 
+        override suspend fun readHeadsUpEnabled(): Result<Int> =
+            readHeadsUpHandler?.invoke() ?: Result.success(1)
+
         override suspend fun setHeadsUpEnabled(enabled: Boolean): Result<String> {
             setHeadsUpCalls += enabled
             return Result.success("OK")
@@ -162,16 +177,19 @@ class ProfileEngineImplTest {
             return Result.success("OK")
         }
 
-        override suspend fun readRefreshRateSetting(key: String): Result<String> = when (key) {
-            "min_refresh_rate" -> Result.success(origMinRr)
-            "peak_refresh_rate" -> Result.success(origPeakRr)
-            "user_refresh_rate" -> Result.success(origUserRr)
-            else -> Result.success("")
+        override suspend fun readRefreshRateSetting(key: String): Result<String> {
+            readRefreshRateHandler?.let { return it(key) }
+            return when (key) {
+                "min_refresh_rate" -> Result.success(origMinRr)
+                "peak_refresh_rate" -> Result.success(origPeakRr)
+                "user_refresh_rate" -> Result.success(origUserRr)
+                else -> Result.success("")
+            }
         }
 
         override suspend fun setRefreshRate(hz: Int): Result<String> {
             setRefreshRateCalls += hz
-            return Result.success("OK")
+            return setRefreshRateHandler?.invoke(hz) ?: Result.success("OK")
         }
 
         override suspend fun setRefreshRate(hz: Int, includeUserRefreshRate: Boolean): Result<String> {
@@ -191,7 +209,7 @@ class ProfileEngineImplTest {
 
         override suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
             overlayCalls += Triple(ratio, fps, sdkInt)
-            return Result.success("OK")
+            return overlayHandler?.invoke(pkg, ratio, fps, sdkInt) ?: Result.success("OK")
         }
 
         override suspend fun readDownscaleState(pkg: String): Result<String> {
@@ -420,7 +438,7 @@ class ProfileEngineImplTest {
         assertNull(engine.activeGame.value)
         assertFalse(engine.dndApplied.value)
         assertFalse(engine.downscaleApplied.value)
-        assertEquals(listOf(1), shell.setZenModeCalls)
+        assertEquals(listOf(2), shell.setZenModeCalls)
         assertTrue(shell.downscaleCalls.any { it.second == "disable" })
     }
 
@@ -541,7 +559,7 @@ class ProfileEngineImplTest {
 
         assertTrue(enterResult.isSuccess)
         assertEquals(1, shell.readZenModeCalls)
-        assertEquals(listOf(1), shell.setZenModeCalls)
+        assertTrue(shell.setZenModeCalls.isEmpty())
         assertNull(repo.snapshot?.zenMode)
         assertTrue(repo.savedSnapshots.none { it.zenMode == 0 })
         assertFalse(engine.dndApplied.value)
@@ -549,7 +567,7 @@ class ProfileEngineImplTest {
         val rollbackResult = engine.rollbackAll()
 
         assertTrue(rollbackResult.isSuccess)
-        assertEquals(listOf(1), shell.setZenModeCalls)
+        assertTrue(shell.setZenModeCalls.isEmpty())
         assertNull(repo.snapshot)
     }
 
@@ -1296,5 +1314,295 @@ class ProfileEngineImplTest {
         assertTrue(engine.exitGame().isSuccess)
         assertNull(engine.fpsCapApplied.value)
         assertEquals(listOf(Triple("0.8", 90, 33), Triple("0.8", null, 33)), shell.overlayCalls)
+    }
+
+    @Test
+    fun enterGame_whenPendingSnapshotExists_blocksNewSessionWithoutOverwriting(): Unit = runBlocking {
+        val pendingSnapshot = Snapshot(
+            gamePkg = "com.dts.freefireth",
+            createdAt = 5555L,
+            apps = listOf(AppSnapshot("com.facebook.katana", "allow", "active")),
+            downscaleApplied = true,
+            zenMode = 0
+        )
+        val repo = FakeProfileRepository(
+            initialRestrictList = setOf("com.instagram.android")
+        )
+        val shell = FakeShellGateway(zenMode = 0)
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = true)
+        repo.snapshot = pendingSnapshot
+
+        val res = engine.enterGame("com.nexon.bluearchive")
+
+        assertTrue(res.isFailure)
+        assertEquals(pendingSnapshot, repo.snapshot)
+        assertEquals(0, repo.savedSnapshots.size)
+        assertEquals(0, shell.readZenModeCalls)
+        assertTrue(shell.setZenModeCalls.isEmpty())
+        assertTrue(shell.downscaleCalls.isEmpty())
+        assertFalse(engine.isGaming.value)
+    }
+
+    @Test
+    fun enterGame_whenRefreshRateReadFails_skipsSetRefreshRate(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            readRefreshRateHandler = { key ->
+                if (key == "user_refresh_rate") Result.failure(RuntimeException("read error"))
+                else Result.success("60")
+            }
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 33 },
+            presetProvider = { GameProfilePreset(refreshRateMode = "90") },
+            supportedRefreshRatesProvider = { listOf(60, 120, 144) },
+            isXiaomiProvider = { true }
+        )
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertFalse(engine.refreshRateApplied.value)
+        assertTrue(shell.setRefreshRateCalls.isEmpty())
+        assertFalse(repo.snapshot?.refreshRateApplied == true)
+        assertNull(repo.snapshot?.origMinRefreshRate)
+        assertNull(repo.snapshot?.origPeakRefreshRate)
+        assertNull(repo.snapshot?.origUserRefreshRate)
+    }
+
+    @Test
+    fun enterGame_whenHeadsUpReadFails_skipsHeadsUpMutation(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            zenMode = 0,
+            readHeadsUpHandler = { Result.failure(RuntimeException("heads_up blocked")) }
+        )
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = true)
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertTrue(engine.dndApplied.value)
+        assertFalse(engine.headsUpBlocked.value)
+        assertTrue(shell.setHeadsUpCalls.isEmpty())
+        assertNull(repo.snapshot?.headsUpEnabled)
+    }
+
+    @Test
+    fun rollback_restoresExactDndModes2And3(): Unit = runBlocking {
+        for (origMode in listOf(2, 3)) {
+            val repo = FakeProfileRepository(emptySet())
+            val shell = FakeShellGateway(zenMode = origMode)
+            val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = true)
+
+            assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+            assertEquals(origMode, repo.snapshot?.zenMode)
+            assertTrue(engine.exitGame().isSuccess)
+            assertEquals(listOf(1, origMode), shell.setZenModeCalls)
+        }
+    }
+
+    @Test
+    fun enterGame_android13PartialDownscaleFailureRetainsRollbackExceptNotApplied(): Unit = runBlocking {
+        // Android 13+ partial failure with APPLIED/UNKNOWN keeps downscaleApplied = true
+        val repo1 = FakeProfileRepository(emptySet())
+        val shell1 = FakeShellGateway(
+            downscaleHandler = { _, _, _ -> Result.failure(RuntimeException("cmd game mode failed")) },
+            downscaleStateHandler = { Result.success("UNKNOWN") }
+        )
+        val engine1 = createEngineWithFakeShell(repo = repo1, shell = shell1, dndEnabled = false, sdkInt = 33)
+        assertTrue(engine1.enterGame("com.dts.freefireth").isSuccess)
+        assertTrue(repo1.snapshot?.downscaleApplied == true)
+
+        // Android 13+ failure with confirmed NOT_APPLIED clears downscaleApplied = false
+        val repo2 = FakeProfileRepository(emptySet())
+        val shell2 = FakeShellGateway(
+            downscaleHandler = { _, _, _ -> Result.failure(RuntimeException("device_config denied")) },
+            downscaleStateHandler = { Result.success("NOT_APPLIED") }
+        )
+        val engine2 = createEngineWithFakeShell(repo = repo2, shell = shell2, dndEnabled = false, sdkInt = 33)
+        assertTrue(engine2.enterGame("com.dts.freefireth").isSuccess)
+        assertFalse(repo2.snapshot?.downscaleApplied == true)
+
+        // Android 12 single command failure clears downscaleApplied = false
+        val repo3 = FakeProfileRepository(emptySet())
+        val shell3 = FakeShellGateway(
+            downscaleHandler = { _, _, _ -> Result.failure(RuntimeException("downscale failed")) },
+            downscaleStateHandler = { Result.success("UNKNOWN") }
+        )
+        val engine3 = createEngineWithFakeShell(repo = repo3, shell = shell3, dndEnabled = false, sdkInt = 31)
+        assertTrue(engine3.enterGame("com.dts.freefireth").isSuccess)
+        assertFalse(repo3.snapshot?.downscaleApplied == true)
+    }
+
+    @Test
+    fun enterGame_neverRestrictsOpaqueBanksOrContactsEvenIfInRestrictList(): Unit = runBlocking {
+        val repo = FakeProfileRepository(
+            setOf("com.mbmobile", "com.VCB", "com.android.contacts", "com.google.android.youtube")
+        )
+        val restricted = mutableListOf<String>()
+        val shell = FakeShellGateway(
+            restrictHandler = { pkg ->
+                restricted += pkg
+                Result.success("OK")
+            },
+            execHandler = { cmd ->
+                when {
+                    cmd == "pm path android" -> Result.success("package:/system/framework/framework-res.apk")
+                    cmd.startsWith("pm path ") -> Result.success("package:/data/app/base.apk")
+                    cmd.startsWith("appops get ") -> Result.success("RUN_ANY_IN_BACKGROUND: allow")
+                    cmd.startsWith("am get-standby-bucket ") -> Result.success("10")
+                    else -> Result.success("")
+                }
+            }
+        )
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = false, sdkInt = 31)
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertEquals(listOf("com.google.android.youtube"), restricted)
+        assertEquals(listOf("com.google.android.youtube"), repo.snapshot?.apps?.map { it.pkg })
+    }
+
+    @Test
+    fun enterGame_whenCorruptedSnapshotExists_blocksEntry_andRollbackAllClearsIt(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        repo.corruptedReason = "Corrupted JSON in DataStore"
+        val shell = FakeShellGateway()
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = false, sdkInt = 33)
+
+        val enterRes = engine.enterGame("com.dts.freefireth")
+        assertTrue(enterRes.isFailure)
+        assertNotNull(repo.corruptedReason)
+        assertTrue(repo.savedSnapshots.isEmpty())
+
+        val exitRes = engine.exitGame()
+        assertTrue(exitRes.isFailure)
+        assertNotNull(repo.corruptedReason)
+
+        val rollbackAllRes = engine.rollbackAll()
+        assertTrue(rollbackAllRes.isSuccess)
+        assertNull(repo.corruptedReason)
+        assertEquals(1, repo.clearCalls)
+    }
+
+    @Test
+    fun enterGame_skipsExemptedAndNeverStandbyBuckets(): Unit = runBlocking {
+        val repo = FakeProfileRepository(
+            setOf("com.zing.zalo", "com.never.app", "com.normal.app")
+        )
+        val restricted = mutableListOf<String>()
+        val shell = FakeShellGateway(
+            restrictHandler = { pkg ->
+                restricted += pkg
+                Result.success("OK")
+            },
+            execHandler = { cmd ->
+                when {
+                    cmd == "pm path android" -> Result.success("package:/system/framework/framework-res.apk")
+                    cmd.startsWith("pm path ") -> Result.success("package:/data/app/base.apk")
+                    cmd.startsWith("appops get ") -> Result.success("RUN_ANY_IN_BACKGROUND: allow")
+                    cmd == "am get-standby-bucket com.zing.zalo" -> Result.success("5")
+                    cmd == "am get-standby-bucket com.never.app" -> Result.success("never")
+                    cmd == "am get-standby-bucket com.normal.app" -> Result.success("10")
+                    else -> Result.success("")
+                }
+            }
+        )
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = false, sdkInt = 31)
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertEquals(listOf("com.normal.app"), restricted)
+        assertEquals(listOf("com.normal.app"), repo.snapshot?.apps?.map { it.pkg })
+    }
+
+    @Test
+    fun enterGame_whenSetRefreshRateFails_retainsAppliedFlagAndOriginalsForRollback(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            origMinRr = "60",
+            origPeakRr = "120",
+            setRefreshRateHandler = { Result.failure(RuntimeException("peak_refresh_rate write failed")) }
+        )
+        val preset = GameProfilePreset(
+            dndEnabled = false,
+            clearBgRam = false,
+            blockNetworkScan = false,
+            performanceGameMode = false,
+            refreshRateMode = "60"
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            sdkIntProvider = { 33 },
+            presetProvider = { preset },
+            supportedRefreshRatesProvider = { listOf(60, 120) },
+            isXiaomiProvider = { false }
+        )
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertFalse(engine.refreshRateApplied.value)
+        assertTrue(repo.snapshot?.refreshRateApplied == true)
+        assertEquals("60", repo.snapshot?.origMinRefreshRate)
+        assertEquals("120", repo.snapshot?.origPeakRefreshRate)
+
+        assertTrue(engine.exitGame().isSuccess)
+        assertEquals(listOf("60" to "120"), shell.restoreRefreshRateCalls)
+    }
+
+    @Test
+    fun enterGame_whenOverlayFails_keepsFpsCapRollbackWithoutMarkingGameModeApplied(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            overlayHandler = { _, _, _, _ -> Result.failure(RuntimeException("cmd game mode failed")) }
+        )
+        val preset = GameProfilePreset(
+            dndEnabled = false,
+            clearBgRam = false,
+            blockNetworkScan = false,
+            performanceGameMode = false,
+            targetFps = 90
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            sdkIntProvider = { 33 },
+            downscaleRatioProvider = { "0.8" },
+            presetProvider = { preset }
+        )
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertTrue(repo.snapshot?.fpsCapApplied == true)
+        assertFalse(repo.snapshot?.gameModeApplied == true)
+        assertNull(engine.fpsCapApplied.value)
+    }
+
+    @Test
+    fun enterGame_whenDndAppliesStrongerMode_marksDndNotAppliedButPreservesZenRollback(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        var currentZen = 0
+        val shell = FakeShellGateway(
+            readZenModeHandler = { Result.success(currentZen) },
+            setZenModeHandler = { mode ->
+                currentZen = if (mode == 1) 2 else mode
+                Result.success("OK")
+            }
+        )
+        val engine = createEngineWithFakeShell(repo = repo, shell = shell, dndEnabled = true, sdkInt = 33)
+
+        assertTrue(engine.enterGame("com.dts.freefireth").isSuccess)
+        assertFalse(engine.dndApplied.value)
+        assertEquals(0, repo.snapshot?.zenMode)
+
+        assertTrue(engine.exitGame().isSuccess)
+        assertEquals(0, currentZen)
+        assertEquals(listOf(1, 0), shell.setZenModeCalls)
     }
 }

@@ -1,5 +1,6 @@
 package com.optimizer.gameboost.monitor
 
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
 import com.optimizer.gameboost.GameBoostApp
 import com.optimizer.gameboost.data.ProfileRepositoryImpl
 import com.optimizer.gameboost.data.SettingsStore
@@ -38,7 +40,7 @@ class GameMonitorService : Service() {
         private const val CHANNEL_ID = GameBoostApp.MONITOR_CHANNEL_ID
         private const val NOTIF_ID = 1
         private const val POLL_MS = 4000L
-        private const val ROLLBACK_TIMEOUT_MS = 5_000L
+        private const val ROLLBACK_TIMEOUT_MS = 30_000L
         const val ACTION_STOP = "com.optimizer.gameboost.monitor.ACTION_STOP"
 
         @Volatile
@@ -155,6 +157,16 @@ class GameMonitorService : Service() {
 
     private suspend fun tick() {
         val autoDetect = settings.autoDetectEnabledFlow.first()
+        val usageGranted = hasUsageAccess()
+        if (!usageGranted) {
+            if (engine.isGaming.value) {
+                engine.exitGame()
+                settings.setGamingProfileEnabled(false)
+            }
+            tracker.onSessionExited()
+            stopSelf()
+            return
+        }
         val games = (GAME_PACKAGES - settings.removedGamesFlow.first()) + settings.customGamesFlow.first()
         val fg = queryForegroundPackage()
         val powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
@@ -190,6 +202,12 @@ class GameMonitorService : Service() {
             }
         }
     }
+
+    private fun hasUsageAccess(): Boolean = runCatching {
+        val appOps = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+        appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) ==
+            AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
 
     private fun queryForegroundPackage(): String? {
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
