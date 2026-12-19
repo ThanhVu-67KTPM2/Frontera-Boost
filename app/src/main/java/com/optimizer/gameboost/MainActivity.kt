@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
     private var autoDetectEnabled by mutableStateOf(false)
     private var autoDetectLoaded by mutableStateOf(false)
     private var restrictedApps by mutableStateOf<Set<String>>(emptySet())
+    private var heavyRamSuggestions by mutableStateOf<List<Pair<String, Int>>>(emptyList())
     private var gameDownscales by mutableStateOf<Map<String, String>>(emptyMap())
     private var gamePresets by mutableStateOf<Map<String, GameProfilePreset>>(emptyMap())
     private var supportedRefreshRates by mutableStateOf<List<Int>>(listOf(60))
@@ -361,6 +362,40 @@ class MainActivity : ComponentActivity() {
                                     Text("Các ứng dụng trong danh sách sẽ bị hạn chế trong phiên chơi tiếp theo. Ứng dụng được bảo vệ không thể chọn.", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
                                     OutlinedButton(onClick = { showBackgroundPicker = true; loadInstalledApps() }, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, crimsonBorder)) {
                                         Text("＋  Thêm ứng dụng nền", color = crimsonText)
+                                    }
+                                    if (heavyRamSuggestions.isNotEmpty()) {
+                                        Text(
+                                            "ĐANG NGỐN RAM NGOÀI DANH SÁCH (CHẠM ĐỂ THÊM)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = crimsonBright
+                                        )
+                                        Row(
+                                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            heavyRamSuggestions.forEach { (pkg, mb) ->
+                                                FilterChip(
+                                                    selected = false,
+                                                    onClick = {
+                                                        updateRestrictedApps(restrictedApps + pkg)
+                                                        heavyRamSuggestions = heavyRamSuggestions.filterNot { it.first == pkg }
+                                                        status = "Đã thêm ${resolveAppLabel(pkg)} vào danh sách hạn chế nền"
+                                                    },
+                                                    label = { Text("＋ ${resolveAppLabel(pkg)} · ${mb}MB", fontSize = 12.sp, maxLines = 1) },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    colors = FilterChipDefaults.filterChipColors(
+                                                        containerColor = crimsonSurface2,
+                                                        labelColor = crimsonText
+                                                    ),
+                                                    border = FilterChipDefaults.filterChipBorder(
+                                                        enabled = true,
+                                                        selected = false,
+                                                        borderColor = crimsonBorder
+                                                    )
+                                                )
+                                            }
+                                        }
                                     }
                                     if (restrictedApps.isEmpty()) Text("Chưa có ứng dụng nền nào", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
                                     restrictedApps
@@ -694,6 +729,25 @@ class MainActivity : ComponentActivity() {
                                                     val next = !(preset.dndEnabled ?: dndEnabled)
                                                     preset.copy(dndEnabled = next)
                                                 }
+                                            }
+                                        }
+                                        Row(
+                                            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            presetChip(
+                                                label = "Tạm tắt Auto-Sync",
+                                                selected = currentPreset.disableAutoSync,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                updatePreset(selectedGame) { it.copy(disableAutoSync = !it.disableAutoSync) }
+                                            }
+                                            presetChip(
+                                                label = "Tắt mờ & Hiệu ứng",
+                                                selected = currentPreset.reduceUiEffects,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                updatePreset(selectedGame) { it.copy(reduceUiEffects = !it.reduceUiEffects) }
                                             }
                                         }
                                         Text(
@@ -1285,6 +1339,9 @@ class MainActivity : ComponentActivity() {
                     (if (engine.dndApplied.value) " · DND bật" else "") +
                     (if (engine.headsUpBlocked.value) " · Chặn pop-up" else "") +
                     (if (engine.gameModeApplied.value) " · Game Mode" else "") +
+                    (if (engine.miuiPerfApplied.value) " · MIUI Hiệu suất" else "") +
+                    (if (engine.uiEffectsApplied.value) " · Tắt hiệu ứng" else "") +
+                    (if (engine.autoSyncPaused.value) " · Tắt Auto-Sync" else "") +
                     (if (engine.networkScanBlocked.value) " · Chặn quét Wi-Fi/BLE" else "") +
                     (if (engine.refreshRateApplied.value) " · Khóa Hz" else "") +
                     (if (appliedFps != null) " · Trần ${appliedFps} FPS" else "") +
@@ -1336,11 +1393,26 @@ class MainActivity : ComponentActivity() {
         if (!shizukuReady || selectedGame.isBlank()) {
             realZenMode = null
             realDownscale = "không xác định"
+            heavyRamSuggestions = emptyList()
             return
         }
         realZenMode = ShizukuShell.readZenMode().getOrNull()
         realDownscale = ShizukuShell.readDownscaleState(selectedGame).getOrNull()
             ?.trim()?.ifEmpty { null } ?: "không xác định"
+        val trackedGames = (GAME_OPTIONS.map { it.first }.filter { it !in removedGames } + customGames).toSet() + selectedGame
+        val topRam = withContext(Dispatchers.IO) { ShizukuShell.queryTopRamPackages() }.getOrNull()
+            .orEmpty()
+            .filter { (pkg, _) ->
+                pkg !in restrictedApps &&
+                    pkg !in trackedGames &&
+                    ShizukuShell.isSafeForAutoCachedTrim(pkg, packageManager, trackedGames) &&
+                    packageManager.getLaunchIntentForPackage(pkg) != null
+            }
+            .take(5)
+        heavyRamSuggestions = topRam
+        if (topRam.isNotEmpty()) {
+            loadDisplayedAppLabels(topRam.map { it.first }.toSet())
+        }
     }
 
     private fun fmtDiag(v: MiuiDiagnosticValue): String =

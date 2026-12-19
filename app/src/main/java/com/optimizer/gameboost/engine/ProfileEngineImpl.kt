@@ -1,5 +1,6 @@
 package com.optimizer.gameboost.engine
 
+import android.content.ContentResolver
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -55,8 +56,25 @@ class ProfileEngineImpl(
         val settings = SettingsStore(context.applicationContext)
         (SettingsStore.DEFAULT_GAMES.toSet() - settings.removedGamesFlow.first()) + settings.customGamesFlow.first()
     },
-    private val isXiaomiProvider: () -> Boolean = { isXiaomiDevice() }
+    private val isXiaomiProvider: () -> Boolean = { isXiaomiDevice() },
+    private val autoSyncGateway: AutoSyncGateway = SystemAutoSyncGateway
 ) : ProfileEngine {
+
+    interface AutoSyncGateway {
+        fun readMasterSync(): Boolean?
+        fun setMasterSync(enabled: Boolean): Boolean
+    }
+
+    private object SystemAutoSyncGateway : AutoSyncGateway {
+        override fun readMasterSync(): Boolean? =
+            runCatching { ContentResolver.getMasterSyncAutomatically() }.getOrNull()
+
+        override fun setMasterSync(enabled: Boolean): Boolean =
+            runCatching {
+                ContentResolver.setMasterSyncAutomatically(enabled)
+                true
+            }.getOrDefault(false)
+    }
 
     interface ShellGateway {
         fun isAvailable(): Boolean
@@ -89,6 +107,28 @@ class ProfileEngineImpl(
         suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
             Result.success("OK")
         suspend fun readDownscaleState(pkg: String): Result<String>
+        suspend fun readMiuiPerfSetting(key: String): Result<String> =
+            Result.failure(UnsupportedOperationException("MIUI perf not configured"))
+        suspend fun setMiuiPerformanceMode(enabled: Boolean): Result<String> = Result.success("OK")
+        suspend fun restoreMiuiPerformanceMode(origPowerPerf: String?, origSpeed: String?): Result<String> =
+            restoreMiuiPerformanceMode(null, origPowerPerf, origSpeed)
+        suspend fun restoreMiuiPerformanceMode(
+            origPowerBalanced: String?,
+            origPowerPerf: String?,
+            origSpeed: String?
+        ): Result<String> = Result.success("OK")
+        suspend fun readUiEffectSetting(key: String): Result<String> =
+            Result.failure(UnsupportedOperationException("UI effects not configured"))
+        suspend fun applyReducedUiEffects(): Result<String> = Result.success("OK")
+        suspend fun restoreUiEffects(
+            origBlur: String?,
+            origWindowAnim: String?,
+            origTransitionAnim: String?,
+            origAnimator: String?
+        ): Result<String> = Result.success("OK")
+        suspend fun queryCachedPackages(): Result<List<String>> = Result.success(emptyList())
+        suspend fun trimSafeCachedMemory(packages: List<String>, includeCacheTrim: Boolean = true): Result<String> =
+            Result.success("OK")
     }
 
     companion object {
@@ -144,6 +184,9 @@ class ProfileEngineImpl(
     private val _refreshRateApplied = MutableStateFlow(false)
     private val _fpsCapApplied = MutableStateFlow<Int?>(null)
     private val _ramTrimmedCount = MutableStateFlow(0)
+    private val _miuiPerfApplied = MutableStateFlow(false)
+    private val _uiEffectsApplied = MutableStateFlow(false)
+    private val _autoSyncPaused = MutableStateFlow(false)
 
     override val isGaming: StateFlow<Boolean> = _isGaming.asStateFlow()
     override val activeGame: StateFlow<String?> = _activeGame.asStateFlow()
@@ -156,6 +199,9 @@ class ProfileEngineImpl(
     val refreshRateApplied: StateFlow<Boolean> = _refreshRateApplied.asStateFlow()
     val fpsCapApplied: StateFlow<Int?> = _fpsCapApplied.asStateFlow()
     val ramTrimmedCount: StateFlow<Int> = _ramTrimmedCount.asStateFlow()
+    val miuiPerfApplied: StateFlow<Boolean> = _miuiPerfApplied.asStateFlow()
+    val uiEffectsApplied: StateFlow<Boolean> = _uiEffectsApplied.asStateFlow()
+    val autoSyncPaused: StateFlow<Boolean> = _autoSyncPaused.asStateFlow()
 
     init {
         // Nếu app bị kill giữa chừng khi đang Gaming, khôi phục DND/app nền theo Snapshot nhưng vẫn giữ downscale cố định.
@@ -305,6 +351,61 @@ class ProfileEngineImpl(
         val readOrigMinRr: String? = if (canChangeRefreshRate) minRrRes?.getOrNull() else null
         val readOrigPeakRr: String? = if (canChangeRefreshRate) peakRrRes?.getOrNull() else null
         val readOrigUserRr: String? = if (canChangeRefreshRate && isXiaomi) userRrRes?.getOrNull() else null
+        val canChangeMiuiPerf = preset.performanceGameMode && isXiaomi
+        val powerBalancedRes: Result<String>? = if (canChangeMiuiPerf) {
+            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_BALANCED_MODE_OPEN") }
+        } else {
+            null
+        }
+        val powerPerfRes: Result<String>? = if (canChangeMiuiPerf) {
+            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_PERFORMANCE_MODE_OPEN") }
+        } else {
+            null
+        }
+        val speedModeRes: Result<String>? = if (canChangeMiuiPerf) {
+            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("speed_mode") }
+        } else {
+            null
+        }
+        val canApplyMiuiPerf = canChangeMiuiPerf &&
+            powerBalancedRes?.isSuccess == true &&
+            powerPerfRes?.isSuccess == true &&
+            speedModeRes?.isSuccess == true
+        val readOrigPowerBalanced: String? = if (canApplyMiuiPerf) powerBalancedRes?.getOrNull() else null
+        val readOrigPowerPerf: String? = if (canApplyMiuiPerf) powerPerfRes?.getOrNull() else null
+        val readOrigSpeedMode: String? = if (canApplyMiuiPerf) speedModeRes?.getOrNull() else null
+
+        val wantUiEffects = preset.reduceUiEffects
+        val blurRes: Result<String>? = if (wantUiEffects) {
+            withContext(Dispatchers.IO) { shell.readUiEffectSetting("disable_window_blurs") }
+        } else {
+            null
+        }
+        val winAnimRes: Result<String>? = if (wantUiEffects) {
+            withContext(Dispatchers.IO) { shell.readUiEffectSetting("window_animation_scale") }
+        } else {
+            null
+        }
+        val transAnimRes: Result<String>? = if (wantUiEffects) {
+            withContext(Dispatchers.IO) { shell.readUiEffectSetting("transition_animation_scale") }
+        } else {
+            null
+        }
+        val animatorRes: Result<String>? = if (wantUiEffects) {
+            withContext(Dispatchers.IO) { shell.readUiEffectSetting("animator_duration_scale") }
+        } else {
+            null
+        }
+        val canApplyUiEffects = wantUiEffects &&
+            blurRes?.isSuccess == true &&
+            winAnimRes?.isSuccess == true &&
+            transAnimRes?.isSuccess == true &&
+            animatorRes?.isSuccess == true
+        val origAutoSync: Boolean? = if (preset.disableAutoSync) {
+            withContext(Dispatchers.IO) { autoSyncGateway.readMasterSync() }?.takeIf { it }
+        } else {
+            null
+        }
 
         // 3. Ghi Snapshot TRƯỚC khi đổi bất cứ thứ gì. Các cờ applied được cập nhật theo kết quả thật.
         var snapshot = Snapshot(
@@ -517,6 +618,71 @@ class ProfileEngineImpl(
         _gameModeApplied.value = gmApplied
         _fpsCapApplied.value = fpsCapResult
 
+        var miuiPerfOk = false
+        if (canApplyMiuiPerf) {
+            snapshot = snapshot.copy(
+                miuiPerfApplied = true,
+                origPowerBalancedMode = readOrigPowerBalanced,
+                origPowerPerfMode = readOrigPowerPerf,
+                origSpeedMode = readOrigSpeedMode
+            )
+            snapshots.save(snapshot)
+            val mpRes = withContext(Dispatchers.IO) { shell.setMiuiPerformanceMode(true) }
+            if (mpRes.isSuccess) {
+                val verifiedSpeed = withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("speed_mode") }.getOrNull()
+                val verifiedPerf = withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_PERFORMANCE_MODE_OPEN") }.getOrNull()
+                miuiPerfOk = (verifiedSpeed == "1" || verifiedPerf == "1")
+                log(
+                    if (miuiPerfOk) "OK: Bật Chế độ Hiệu suất MIUI (POWER_BALANCED=0, POWER_PERF=$verifiedPerf, speed_mode=$verifiedSpeed)"
+                    else "Cảnh báo Chế độ Hiệu suất MIUI: lệnh chạy OK nhưng MIUI chưa giữ cờ hiệu suất"
+                )
+            } else {
+                // Giữ miuiPerfApplied = true + giá trị gốc vì chuỗi `&&` có thể đã ghi xong key đầu tiên.
+                log("Cảnh báo Chế độ Hiệu suất MIUI (giữ cờ rollback): ${mpRes.exceptionOrNull()?.message}")
+            }
+        } else if (canChangeMiuiPerf) {
+            log("Bỏ qua Chế độ Hiệu suất MIUI: không đọc được giá trị gốc")
+        }
+        _miuiPerfApplied.value = miuiPerfOk
+
+        var uiEffectsOk = false
+        if (canApplyUiEffects) {
+            snapshot = snapshot.copy(
+                uiEffectsApplied = true,
+                origDisableWindowBlurs = blurRes?.getOrNull(),
+                origWindowAnimScale = winAnimRes?.getOrNull(),
+                origTransitionAnimScale = transAnimRes?.getOrNull(),
+                origAnimatorScale = animatorRes?.getOrNull()
+            )
+            snapshots.save(snapshot)
+            val uiRes = withContext(Dispatchers.IO) { shell.applyReducedUiEffects() }
+            if (uiRes.isSuccess) {
+                uiEffectsOk = true
+                log("OK: Đã tạm tắt mờ cửa sổ & hiệu ứng chuyển động hệ thống")
+            } else {
+                log("Cảnh báo tắt hiệu ứng UI (giữ cờ rollback): ${uiRes.exceptionOrNull()?.message}")
+            }
+        } else if (wantUiEffects) {
+            log("Bỏ qua tắt hiệu ứng UI: không đọc được giá trị gốc")
+        }
+        _uiEffectsApplied.value = uiEffectsOk
+
+        var autoSyncOk = false
+        if (origAutoSync == true) {
+            snapshot = snapshot.copy(origAutoSyncEnabled = true)
+            snapshots.save(snapshot)
+            val syncDisabled = withContext(Dispatchers.IO) { autoSyncGateway.setMasterSync(false) }
+            if (syncDisabled) {
+                autoSyncOk = true
+                log("OK: Đã tạm tắt Auto-Sync nền trong lúc chơi")
+            } else {
+                snapshot = snapshot.copy(origAutoSyncEnabled = null)
+                snapshots.save(snapshot)
+                log("Cảnh báo: không tạm tắt được Auto-Sync")
+            }
+        }
+        _autoSyncPaused.value = autoSyncOk
+
         // 5c. Khóa tần số quét màn hình chỉ khi đọc đủ giá trị gốc (hỗ trợ cả mức trung gian/tùy chỉnh và user_refresh_rate trên MIUI).
         var rrApplied = false
         if (targetRefreshHz != null && canChangeRefreshRate) {
@@ -568,6 +734,30 @@ class ProfileEngineImpl(
                 log("${if (useForceStop) "đóng hẳn" else "xả RAM nhẹ"} $pkg: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
             }
         }
+        if (preset.clearBgRam) {
+            val sweepExcludedGames = runCatching { trackedGamesProvider() }.getOrDefault(emptySet()) + gamePkg
+            val alreadyHandled = toRestrict.toSet() + alreadyRestricted.toSet()
+            val sweepPm = runCatching { context.packageManager }.getOrNull()
+            val cachedPkgs = withContext(Dispatchers.IO) { shell.queryCachedPackages() }.getOrNull()
+                .orEmpty()
+                .filter { pkg ->
+                    pkg !in alreadyHandled &&
+                        ShizukuShell.isSafeForAutoCachedTrim(pkg, sweepPm, sweepExcludedGames)
+                }
+            if (cachedPkgs.isNotEmpty()) {
+                val sweepRes = withContext(Dispatchers.IO) {
+                    shell.trimSafeCachedMemory(cachedPkgs, includeCacheTrim = true)
+                }
+                if (sweepRes.isSuccess) {
+                    clearedCount += cachedPkgs.size
+                    log("Xả RAM sâu (cached an toàn): ${cachedPkgs.size} app (${cachedPkgs.take(5).joinToString()}${if (cachedPkgs.size > 5) "..." else ""})")
+                } else {
+                    log("Cảnh báo xả RAM sâu: ${sweepRes.exceptionOrNull()?.message}")
+                }
+            } else {
+                withContext(Dispatchers.IO) { shell.trimSafeCachedMemory(emptyList(), includeCacheTrim = true) }
+            }
+        }
         _ramTrimmedCount.value = clearedCount
 
         _activeGame.value = gamePkg
@@ -577,6 +767,9 @@ class ProfileEngineImpl(
             if (headsUpOk) append(" · Chặn pop-up")
             if (dsApplied) append(" · Downscale $ratio")
             if (gmApplied) append(" · Game Mode")
+            if (miuiPerfOk) append(" · MIUI Hiệu suất")
+            if (uiEffectsOk) append(" · Tắt hiệu ứng")
+            if (autoSyncOk) append(" · Tắt Auto-Sync")
             if (wifiBlocked || bleBlocked) append(" · Chặn quét Wi-Fi/BLE")
             if (rrApplied) append(" · Khóa ${targetRefreshHz}Hz")
             if (fpsCapResult != null) append(" · Trần ${fpsCapResult} FPS")
@@ -614,6 +807,9 @@ class ProfileEngineImpl(
                 _refreshRateApplied.value = false
                 _fpsCapApplied.value = null
                 _ramTrimmedCount.value = 0
+                _miuiPerfApplied.value = false
+                _uiEffectsApplied.value = false
+                _autoSyncPaused.value = false
                 return@withLock Result.success(Unit)
             }
             is SnapshotLoadResult.Corrupted -> {
@@ -632,6 +828,9 @@ class ProfileEngineImpl(
                 _refreshRateApplied.value = false
                 _fpsCapApplied.value = null
                 _ramTrimmedCount.value = 0
+                _miuiPerfApplied.value = false
+                _uiEffectsApplied.value = false
+                _autoSyncPaused.value = false
                 log("Đã dọn Snapshot bị hỏng theo yêu cầu Khôi phục nguyên bản (${loadRes.reason})")
                 return@withLock Result.success(Unit)
             }
@@ -691,6 +890,34 @@ class ProfileEngineImpl(
             }
             if (r.isFailure) failures++
             log("khôi phục Game Mode standard (${snapshot.gamePkg}): ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
+        }
+        if (snapshot.miuiPerfApplied) {
+            val r = withContext(Dispatchers.IO) {
+                shell.restoreMiuiPerformanceMode(
+                    snapshot.origPowerBalancedMode,
+                    snapshot.origPowerPerfMode,
+                    snapshot.origSpeedMode
+                )
+            }
+            if (r.isFailure) failures++
+            log("khôi phục Chế độ Hiệu suất MIUI: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
+        }
+        if (snapshot.uiEffectsApplied) {
+            val r = withContext(Dispatchers.IO) {
+                shell.restoreUiEffects(
+                    snapshot.origDisableWindowBlurs,
+                    snapshot.origWindowAnimScale,
+                    snapshot.origTransitionAnimScale,
+                    snapshot.origAnimatorScale
+                )
+            }
+            if (r.isFailure) failures++
+            log("khôi phục hiệu ứng UI hệ thống: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
+        }
+        if (snapshot.origAutoSyncEnabled == true) {
+            val ok = withContext(Dispatchers.IO) { autoSyncGateway.setMasterSync(true) }
+            if (!ok) failures++
+            log("khôi phục Auto-Sync: ${if (ok) "OK" else "LỖI"}")
         }
         val origWifi = snapshot.wifiScanAlwaysEnabled
         if (origWifi != null) {
@@ -760,6 +987,9 @@ class ProfileEngineImpl(
         _refreshRateApplied.value = false
         _fpsCapApplied.value = null
         _ramTrimmedCount.value = 0
+        _miuiPerfApplied.value = false
+        _uiEffectsApplied.value = false
+        _autoSyncPaused.value = false
         log("Đã khôi phục xong và xóa Snapshot")
         Result.success(Unit)
         } catch (ce: CancellationException) {
@@ -918,4 +1148,27 @@ private object ShizukuShellGateway : ProfileEngineImpl.ShellGateway {
         ShizukuShell.applyGameOverlay(pkg, ratio, fps, sdkInt)
     override suspend fun readDownscaleState(pkg: String): Result<String> =
         ShizukuShell.readDownscaleState(pkg)
+    override suspend fun readMiuiPerfSetting(key: String): Result<String> =
+        ShizukuShell.readMiuiPerfSetting(key)
+    override suspend fun setMiuiPerformanceMode(enabled: Boolean): Result<String> =
+        ShizukuShell.setMiuiPerformanceMode(enabled)
+    override suspend fun restoreMiuiPerformanceMode(
+        origPowerBalanced: String?,
+        origPowerPerf: String?,
+        origSpeed: String?
+    ): Result<String> = ShizukuShell.restoreMiuiPerformanceMode(origPowerBalanced, origPowerPerf, origSpeed)
+    override suspend fun readUiEffectSetting(key: String): Result<String> =
+        ShizukuShell.readUiEffectSetting(key)
+    override suspend fun applyReducedUiEffects(): Result<String> =
+        ShizukuShell.applyReducedUiEffects()
+    override suspend fun restoreUiEffects(
+        origBlur: String?,
+        origWindowAnim: String?,
+        origTransitionAnim: String?,
+        origAnimator: String?
+    ): Result<String> = ShizukuShell.restoreUiEffects(origBlur, origWindowAnim, origTransitionAnim, origAnimator)
+    override suspend fun queryCachedPackages(): Result<List<String>> =
+        ShizukuShell.queryCachedPackages()
+    override suspend fun trimSafeCachedMemory(packages: List<String>, includeCacheTrim: Boolean): Result<String> =
+        ShizukuShell.trimSafeCachedMemory(packages, includeCacheTrim)
 }

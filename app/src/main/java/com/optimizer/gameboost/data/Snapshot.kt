@@ -41,7 +41,23 @@ data class Snapshot(
     /** Giá trị gốc `user_refresh_rate` trên MIUI/HyperOS ("" = xóa khi khôi phục; null = không đụng). */
     val origUserRefreshRate: String? = null,
     /** true = đã đặt trần FPS qua `game_overlay` trên Android 13+. */
-    val fpsCapApplied: Boolean = false
+    val fpsCapApplied: Boolean = false,
+    /** true = đã bật chế độ hiệu suất MIUI (`POWER_PERFORMANCE_MODE_OPEN` / `speed_mode`). */
+    val miuiPerfApplied: Boolean = false,
+    /** Giá trị gốc `POWER_BALANCED_MODE_OPEN` ("" = xóa khi khôi phục; null = không đụng). */
+    val origPowerBalancedMode: String? = null,
+    /** Giá trị gốc `POWER_PERFORMANCE_MODE_OPEN` ("" = xóa khi khôi phục; null = không đụng). */
+    val origPowerPerfMode: String? = null,
+    /** Giá trị gốc `speed_mode` ("" = xóa khi khôi phục; null = không đụng). */
+    val origSpeedMode: String? = null,
+    /** true = đã tạm tắt làm mờ & hiệu ứng animation hệ thống. */
+    val uiEffectsApplied: Boolean = false,
+    val origDisableWindowBlurs: String? = null,
+    val origWindowAnimScale: String? = null,
+    val origTransitionAnimScale: String? = null,
+    val origAnimatorScale: String? = null,
+    /** Giá trị gốc Auto-Sync tổng (true = cần bật lại khi thoát game; null = không đổi). */
+    val origAutoSyncEnabled: Boolean? = null
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION: Int = 1

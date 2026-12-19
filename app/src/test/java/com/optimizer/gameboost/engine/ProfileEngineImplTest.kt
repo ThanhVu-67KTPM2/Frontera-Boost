@@ -85,6 +85,11 @@ class ProfileEngineImplTest {
         var readRefreshRateHandler: ((String) -> Result<String>)? = null,
         var setRefreshRateHandler: ((Int) -> Result<String>)? = null,
         var overlayHandler: ((String, String?, Int?, Int) -> Result<String>)? = null,
+        var readMiuiPerfHandler: ((String) -> Result<String>)? = null,
+        var setMiuiPerfHandler: ((Boolean) -> Result<String>)? = null,
+        var readUiEffectHandler: ((String) -> Result<String>)? = null,
+        var applyUiEffectsHandler: (() -> Result<String>)? = null,
+        var cachedPackages: List<String> = emptyList(),
         var downscaleHandler: (String, String, Int) -> Result<String> = { _, _, _ -> Result.success("OK") },
         var downscaleStateHandler: ((String) -> Result<String>)? = null,
         var restrictHandler: (String) -> Result<String> = { Result.success("OK") },
@@ -109,6 +114,11 @@ class ProfileEngineImplTest {
         val restoreRefreshRateCalls = mutableListOf<Pair<String?, String?>>()
         val restoreUserRefreshRateCalls = mutableListOf<String?>()
         val overlayCalls = mutableListOf<Triple<String?, Int?, Int>>()
+        val setMiuiPerfCalls = mutableListOf<Boolean>()
+        val restoreMiuiPerfCalls = mutableListOf<Triple<String?, String?, String?>>()
+        var applyUiEffectsCalls = 0
+        val restoreUiEffectsCalls = mutableListOf<List<String?>>()
+        val trimSafeCachedCalls = mutableListOf<List<String>>()
         private val appliedDownscales = mutableMapOf<String, String>()
 
         override fun isAvailable(): Boolean = available
@@ -216,6 +226,48 @@ class ProfileEngineImplTest {
             downscaleStateHandler?.let { return it(pkg) }
             val applied = appliedDownscales[pkg]
             return Result.success(if (applied != null) "APPLIED:$applied" else "NOT_APPLIED")
+        }
+
+        override suspend fun readMiuiPerfSetting(key: String): Result<String> =
+            readMiuiPerfHandler?.invoke(key) ?: Result.failure(UnsupportedOperationException("not configured"))
+
+        override suspend fun setMiuiPerformanceMode(enabled: Boolean): Result<String> {
+            setMiuiPerfCalls += enabled
+            return setMiuiPerfHandler?.invoke(enabled) ?: Result.success("OK")
+        }
+
+        override suspend fun restoreMiuiPerformanceMode(
+            origPowerBalanced: String?,
+            origPowerPerf: String?,
+            origSpeed: String?
+        ): Result<String> {
+            restoreMiuiPerfCalls += Triple(origPowerBalanced, origPowerPerf, origSpeed)
+            return Result.success("OK")
+        }
+
+        override suspend fun readUiEffectSetting(key: String): Result<String> =
+            readUiEffectHandler?.invoke(key) ?: Result.failure(UnsupportedOperationException("not configured"))
+
+        override suspend fun applyReducedUiEffects(): Result<String> {
+            applyUiEffectsCalls++
+            return applyUiEffectsHandler?.invoke() ?: Result.success("OK")
+        }
+
+        override suspend fun restoreUiEffects(
+            origBlur: String?,
+            origWindowAnim: String?,
+            origTransitionAnim: String?,
+            origAnimator: String?
+        ): Result<String> {
+            restoreUiEffectsCalls += listOf(origBlur, origWindowAnim, origTransitionAnim, origAnimator)
+            return Result.success("OK")
+        }
+
+        override suspend fun queryCachedPackages(): Result<List<String>> = Result.success(cachedPackages)
+
+        override suspend fun trimSafeCachedMemory(packages: List<String>, includeCacheTrim: Boolean): Result<String> {
+            trimSafeCachedCalls += packages
+            return Result.success("OK")
         }
     }
 
@@ -1604,5 +1656,190 @@ class ProfileEngineImplTest {
         assertTrue(engine.exitGame().isSuccess)
         assertEquals(0, currentZen)
         assertEquals(listOf(1, 0), shell.setZenModeCalls)
+    }
+
+    @Test
+    fun enterGame_xiaomiPerformanceMode_setsAndRestoresOriginals_andSkipsOnReadFailure(): Unit = runBlocking {
+        val repo1 = FakeProfileRepository(emptySet())
+        var balanced = "1"
+        var perf = "0"
+        var speed = "0"
+        val shell1 = FakeShellGateway(
+            readMiuiPerfHandler = { key ->
+                when (key) {
+                    "POWER_BALANCED_MODE_OPEN" -> Result.success(balanced)
+                    "POWER_PERFORMANCE_MODE_OPEN" -> Result.success(perf)
+                    "speed_mode" -> Result.success(speed)
+                    else -> Result.success("")
+                }
+            },
+            setMiuiPerfHandler = { enabled ->
+                if (enabled) {
+                    balanced = "0"
+                    perf = "1"
+                    speed = "1"
+                }
+                Result.success("OK")
+            }
+        )
+        val engine1 = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo1,
+            snapshots = SnapshotStore(repo1),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell1,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 31 },
+            isXiaomiProvider = { true }
+        )
+
+        assertTrue(engine1.enterGame("com.garena.ffvn").isSuccess)
+        assertTrue(engine1.miuiPerfApplied.value)
+        assertEquals(listOf(true), shell1.setMiuiPerfCalls)
+        assertEquals("1", repo1.snapshot?.origPowerBalancedMode)
+        assertEquals("0", repo1.snapshot?.origPowerPerfMode)
+        assertEquals("0", repo1.snapshot?.origSpeedMode)
+
+        assertTrue(engine1.exitGame().isSuccess)
+        assertFalse(engine1.miuiPerfApplied.value)
+        assertEquals(listOf(Triple("1", "0", "0")), shell1.restoreMiuiPerfCalls)
+
+        // Read failure skips mutation completely
+        val repo2 = FakeProfileRepository(emptySet())
+        val shell2 = FakeShellGateway(
+            readMiuiPerfHandler = { Result.failure(RuntimeException("read error")) }
+        )
+        val engine2 = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo2,
+            snapshots = SnapshotStore(repo2),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell2,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 31 },
+            isXiaomiProvider = { true }
+        )
+        assertTrue(engine2.enterGame("com.garena.ffvn").isSuccess)
+        assertFalse(engine2.miuiPerfApplied.value)
+        assertTrue(shell2.setMiuiPerfCalls.isEmpty())
+    }
+
+    @Test
+    fun enterGame_uiEffects_savesAndRestoresScales_andSkipsOnReadFailure(): Unit = runBlocking {
+        val repo1 = FakeProfileRepository(emptySet())
+        val shell1 = FakeShellGateway(
+            readUiEffectHandler = { key ->
+                when (key) {
+                    "disable_window_blurs" -> Result.success("0")
+                    "window_animation_scale" -> Result.success("0.5")
+                    "transition_animation_scale" -> Result.success("0.5")
+                    "animator_duration_scale" -> Result.success("0.5")
+                    else -> Result.success("")
+                }
+            }
+        )
+        val engine1 = createEngineWithFakeShell(repo = repo1, shell = shell1, dndEnabled = false, sdkInt = 31)
+
+        assertTrue(engine1.enterGame("com.garena.ffvn").isSuccess)
+        assertTrue(engine1.uiEffectsApplied.value)
+        assertEquals(1, shell1.applyUiEffectsCalls)
+        assertEquals("0", repo1.snapshot?.origDisableWindowBlurs)
+        assertEquals("0.5", repo1.snapshot?.origAnimatorScale)
+
+        assertTrue(engine1.exitGame().isSuccess)
+        assertFalse(engine1.uiEffectsApplied.value)
+        assertEquals(listOf(listOf("0", "0.5", "0.5", "0.5")), shell1.restoreUiEffectsCalls)
+
+        val repo2 = FakeProfileRepository(emptySet())
+        val shell2 = FakeShellGateway(
+            readUiEffectHandler = { Result.failure(RuntimeException("blur read error")) }
+        )
+        val engine2 = createEngineWithFakeShell(repo = repo2, shell = shell2, dndEnabled = false, sdkInt = 31)
+        assertTrue(engine2.enterGame("com.garena.ffvn").isSuccess)
+        assertFalse(engine2.uiEffectsApplied.value)
+        assertEquals(0, shell2.applyUiEffectsCalls)
+    }
+
+    @Test
+    fun enterGame_autoSync_pausesOnlyWhenOriginallyOnAndRestoresOnExit(): Unit = runBlocking {
+        var masterSync = true
+        val syncGateway = object : ProfileEngineImpl.AutoSyncGateway {
+            override fun readMasterSync(): Boolean? = masterSync
+            override fun setMasterSync(enabled: Boolean): Boolean {
+                masterSync = enabled
+                return true
+            }
+        }
+        val repo1 = FakeProfileRepository(emptySet())
+        val engine1 = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo1,
+            snapshots = SnapshotStore(repo1),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = FakeShellGateway(),
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 31 },
+            autoSyncGateway = syncGateway
+        )
+
+        assertTrue(engine1.enterGame("com.garena.ffvn").isSuccess)
+        assertFalse(masterSync)
+        assertTrue(engine1.autoSyncPaused.value)
+        assertEquals(true, repo1.snapshot?.origAutoSyncEnabled)
+
+        assertTrue(engine1.exitGame().isSuccess)
+        assertTrue(masterSync)
+        assertFalse(engine1.autoSyncPaused.value)
+
+        // Already false -> leave untouched and don't force true on exit
+        masterSync = false
+        val repo2 = FakeProfileRepository(emptySet())
+        val engine2 = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo2,
+            snapshots = SnapshotStore(repo2),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = FakeShellGateway(),
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 31 },
+            autoSyncGateway = syncGateway
+        )
+        assertTrue(engine2.enterGame("com.garena.ffvn").isSuccess)
+        assertFalse(engine2.autoSyncPaused.value)
+        assertNull(repo2.snapshot?.origAutoSyncEnabled)
+        assertTrue(engine2.exitGame().isSuccess)
+        assertFalse(masterSync)
+    }
+
+    @Test
+    fun enterGame_clearBgRam_sweepsSafeCachedAppsAndProtectsChatAndGames(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            cachedPackages = listOf(
+                "com.openai.chatgpt",
+                "com.android.camera",
+                "tw.nekomimi.nekogram",
+                "com.zing.zalo",
+                "com.garena.ffvn",
+                "com.dts.freefireth"
+            )
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 31 },
+            trackedGamesProvider = { setOf("com.garena.ffvn", "com.dts.freefireth") }
+        )
+
+        assertTrue(engine.enterGame("com.garena.ffvn").isSuccess)
+        assertEquals(
+            listOf(listOf("com.openai.chatgpt", "com.android.camera")),
+            shell.trimSafeCachedCalls
+        )
+        assertEquals(2, engine.ramTrimmedCount.value)
     }
 }

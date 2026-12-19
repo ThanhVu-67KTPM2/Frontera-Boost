@@ -20,6 +20,8 @@ data class GameProfilePreset(
     val clearBgRam: Boolean = true,
     val blockNetworkScan: Boolean = true,
     val performanceGameMode: Boolean = true,
+    val disableAutoSync: Boolean = true,
+    val reduceUiEffects: Boolean = true,
     val refreshRateMode: String = REFRESH_DEFAULT,
     val targetFps: Int? = null
 ) {

@@ -382,4 +382,114 @@ class ShizukuShellTest {
         )
         assertNull(ShizukuShell.buildGameOverlayCommand("com.dts.freefireth", "0.8", 999, 33))
     }
+
+    @Test
+    fun cachedTrimParserAndSafety_extractsOnlySafeCachedNonChatApps() {
+        val sampleLru = """
+            ACTIVITY MANAGER LRU PROCESSES (dumpsys activity lru)
+              #70: fg     TOP  LCMN 3864:com.garena.ffvn/u0a388 act:activities
+              #65: cch+ 5 CEM  ---- 17404:ch.protonvpn.android:quick_tile_service/u0a374
+              #63: cch+ 5 CEM  ---- 17097:advanced.scientific.calculator.calc991.plus/u0a265
+              #57: cch+25 CEM  ---- 17291:com.android.htmlviewer:remote/u0a139
+              #56: cch+25 CEM  ---- 17246:com.android.camera/u0a91
+              #54: svc    SVC  ---- 16941:com.whatsapp/u0a249
+              #50: cch+45 CEM  ---- 13297:tw.nekomimi.nekogram/u999a382
+              #47: cch+55 CEM  ---- 16148:com.cloudflare.onedotonedotonedotone/u0a309
+              #44: prcp   FGS  ---N 32222:moe.shizuku.privileged.api/u0a385
+              #34: cch+65 SVC  ---- 23846:com.qualcomm.telephony/u0a222
+        """.trimIndent()
+
+        val parsed = ShizukuShell.parseCachedTrimPackages(sampleLru)
+        assertEquals(
+            listOf(
+                "ch.protonvpn.android",
+                "advanced.scientific.calculator.calc991.plus",
+                "com.android.htmlviewer",
+                "com.android.camera",
+                "tw.nekomimi.nekogram",
+                "com.cloudflare.onedotonedotonedotone"
+            ),
+            parsed
+        )
+
+        val safe = parsed.filter {
+            ShizukuShell.isSafeForAutoCachedTrim(it, null, setOf("com.garena.ffvn"))
+        }
+        assertEquals(
+            listOf(
+                "advanced.scientific.calculator.calc991.plus",
+                "com.android.htmlviewer",
+                "com.android.camera"
+            ),
+            safe
+        )
+        assertEquals(
+            "(am kill advanced.scientific.calculator.calc991.plus 2>/dev/null || true); (am kill com.android.camera 2>/dev/null || true); (pm trim-caches 512M 2>/dev/null || true)",
+            ShizukuShell.buildBatchCachedTrimCommand(listOf("advanced.scientific.calculator.calc991.plus", "com.android.camera", "com.mbmobile"))
+        )
+    }
+
+    @Test
+    fun miuiPerfSettings_parseAndRestoreCommands() {
+        assertEquals("", ShizukuShell.parseSystemBinarySetting("null\n"))
+        assertEquals("0", ShizukuShell.parseSystemBinarySetting("0"))
+        assertEquals("1", ShizukuShell.parseSystemBinarySetting("1\n"))
+        assertNull(ShizukuShell.parseSystemBinarySetting("error"))
+        assertNull(ShizukuShell.parseSystemBinarySetting("2"))
+
+        assertEquals(
+            "settings delete system POWER_PERFORMANCE_MODE_OPEN",
+            ShizukuShell.buildRestoreSystemBinaryCommand("POWER_PERFORMANCE_MODE_OPEN", "")
+        )
+        assertEquals(
+            "settings put system POWER_BALANCED_MODE_OPEN 1",
+            ShizukuShell.buildRestoreSystemBinaryCommand("POWER_BALANCED_MODE_OPEN", "1")
+        )
+        assertEquals(
+            "settings put system speed_mode 0",
+            ShizukuShell.buildRestoreSystemBinaryCommand("speed_mode", "0")
+        )
+        assertNull(ShizukuShell.buildRestoreSystemBinaryCommand("screen_brightness", "0"))
+    }
+
+    @Test
+    fun uiEffectSettings_parseAndRestoreCommands() {
+        assertEquals("", ShizukuShell.parseUiEffectSetting("null\n"))
+        assertEquals("0", ShizukuShell.parseUiEffectSetting("0"))
+        assertEquals("0.5", ShizukuShell.parseUiEffectSetting("0.5\n"))
+        assertNull(ShizukuShell.parseUiEffectSetting("error"))
+        assertNull(ShizukuShell.parseUiEffectSetting("0.5;id"))
+
+        assertEquals(
+            "settings delete global disable_window_blurs",
+            ShizukuShell.buildRestoreUiEffectCommand("disable_window_blurs", "")
+        )
+        assertEquals(
+            "settings put global animator_duration_scale 0.5",
+            ShizukuShell.buildRestoreUiEffectCommand("animator_duration_scale", "0.5")
+        )
+        assertNull(ShizukuShell.buildRestoreUiEffectCommand("unknown_key", "0.5"))
+    }
+
+    @Test
+    fun parseTopRamPackages_aggregatesSubprocessesAndSortsByMb() {
+        val samplePs = """
+               RSS ARGS
+              3488 init second_stage
+                 0 [kthreadd]
+            180000 com.android.chrome
+             90000 com.android.chrome:privileged_process0
+            240000 com.facebook.katana
+             20000 com.small.app
+        """.trimIndent()
+
+        val top = ShizukuShell.parseTopRamPackages(samplePs, minMb = 40)
+        assertEquals(
+            listOf(
+                "com.android.chrome" to 263,
+                "com.facebook.katana" to 234
+            ),
+            top
+        )
+    }
 }

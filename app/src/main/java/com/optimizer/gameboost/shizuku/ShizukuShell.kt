@@ -117,7 +117,32 @@ object ShizukuShell {
     private val VALID_BINARY_GLOBAL_KEYS = setOf("wifi_scan_always_enabled", "ble_scan_always_enabled")
     private val VALID_GAME_MODES = setOf("standard", "performance", "battery")
     private val VALID_REFRESH_RATE_KEYS = setOf("min_refresh_rate", "peak_refresh_rate", "user_refresh_rate")
+    private val VALID_MIUI_PERF_KEYS = setOf("POWER_BALANCED_MODE_OPEN", "POWER_PERFORMANCE_MODE_OPEN", "speed_mode")
+    private val VALID_UI_EFFECT_KEYS = setOf(
+        "disable_window_blurs",
+        "window_animation_scale",
+        "transition_animation_scale",
+        "animator_duration_scale"
+    )
     private val REFRESH_RATE_VALUE_REGEX = Regex("^[0-9]{1,3}(\\.[0-9]{1,2})?$")
+    private val BINARY_SETTING_REGEX = Regex("^[01]$")
+    private val UI_EFFECT_VALUE_REGEX = Regex("^[0-9]+(\\.[0-9]+)?$")
+    private val CACHED_LRU_LINE_REGEX = Regex(
+        """^\s*#\s*\d+:\s*cch(?:\+\s*\d+)?\s+(?:CEM|CAC)\s+\S+\s+\d+:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?::[^\s/]+)?/"""
+    )
+    private val PS_RSS_LINE_REGEX = Regex(
+        """^\s*(\d+)\s+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?::\S+)?\s*$"""
+    )
+    private val AUTO_TRIM_PROTECTED_KEYWORDS = listOf(
+        "zalo", "whatsapp", "telegram", "nekogram", "viber", "discord", "signal",
+        "wechat", "tencent.mm", "jp.naver.line", "skype", "slack", "teams",
+        "protonvpn", "cloudflare", "wireguard", "openvpn", "v2ray", "v2cross", "kiwivpn",
+        "shizuku", "gameboost"
+    )
+    private val AUTO_TRIM_PROTECTED_PREFIXES = listOf(
+        "com.xiaomi.", "com.miui.", "com.qualcomm.", "com.qti.", "android.process.",
+        "com.google.android.gms", "com.google.android.gsf", "com.facebook.orca"
+    )
 
     fun isAvailable(): Boolean = try {
         Shizuku.pingBinder()
@@ -311,6 +336,69 @@ object ShizukuShell {
             ?: return Result.failure(IllegalArgumentException("Package không hợp lệ: $pkg"))
         return exec(cmd)
     }
+
+    /** Lọc danh sách package đang ở trạng thái cached (CEM/CAC) từ `dumpsys activity lru`. */
+    fun parseCachedTrimPackages(lruOutput: String): List<String> =
+        lruOutput.lineSequence()
+            .mapNotNull { line -> CACHED_LRU_LINE_REGEX.find(line)?.groupValues?.getOrNull(1) }
+            .filter { PKG_REGEX.matches(it) }
+            .distinct()
+            .toList()
+
+    /**
+     * Chỉ cho phép tự động dọn `am kill` các app nền ở trạng thái cached không phải chat/VPN/hệ thống/game.
+     * App ngân hàng, launcher, dịch vụ bền vững và app đang chạy vẫn được bảo vệ tuyệt đối.
+     */
+    fun isSafeForAutoCachedTrim(
+        pkg: String,
+        packageManager: PackageManager?,
+        excludedPackages: Set<String> = emptySet()
+    ): Boolean {
+        if (excludedPackages.any { it.equals(pkg, ignoreCase = true) }) return false
+        if (!isSafeToRestrict(pkg, packageManager)) return false
+        val lower = pkg.lowercase()
+        if (AUTO_TRIM_PROTECTED_PREFIXES.any { lower.startsWith(it) || lower == it.removeSuffix(".") }) return false
+        if (AUTO_TRIM_PROTECTED_KEYWORDS.any { lower.contains(it) }) return false
+        return true
+    }
+
+    fun buildBatchCachedTrimCommand(packages: List<String>, includeCacheTrim: Boolean = true): String? {
+        val safePkgs = packages.filter { PKG_REGEX.matches(it) && isSafe(it) }.distinct().take(15)
+        if (safePkgs.isEmpty() && !includeCacheTrim) return null
+        val cmds = buildList {
+            safePkgs.forEach { add("(am kill $it 2>/dev/null || true)") }
+            if (includeCacheTrim) add("(pm trim-caches 512M 2>/dev/null || true)")
+        }
+        return cmds.joinToString("; ")
+    }
+
+    suspend fun queryCachedPackages(): Result<List<String>> =
+        exec("dumpsys activity lru").map { parseCachedTrimPackages(it) }
+
+    suspend fun trimSafeCachedMemory(packages: List<String>, includeCacheTrim: Boolean = true): Result<String> {
+        val cmd = buildBatchCachedTrimCommand(packages, includeCacheTrim)
+            ?: return Result.success("OK")
+        return exec(cmd)
+    }
+
+    /** Phân tích `ps -A -o RSS,ARGS` và gộp RAM (MB) theo package gốc để gợi ý app ngốn RAM trong UI. */
+    fun parseTopRamPackages(psOutput: String, minMb: Int = 40): List<Pair<String, Int>> {
+        val kbByPkg = mutableMapOf<String, Long>()
+        for (line in psOutput.lineSequence()) {
+            val match = PS_RSS_LINE_REGEX.matchEntire(line) ?: continue
+            val rssKb = match.groupValues[1].toLongOrNull() ?: continue
+            val pkg = match.groupValues[2]
+            if (!PKG_REGEX.matches(pkg)) continue
+            kbByPkg[pkg] = (kbByPkg[pkg] ?: 0L) + rssKb
+        }
+        return kbByPkg.entries
+            .map { (pkg, kb) -> pkg to (kb / 1024L).toInt() }
+            .filter { (_, mb) -> mb >= minMb }
+            .sortedByDescending { it.second }
+    }
+
+    suspend fun queryTopRamPackages(minMb: Int = 40): Result<List<Pair<String, Int>>> =
+        exec("ps -A -o RSS,ARGS").map { parseTopRamPackages(it, minMb) }
 
     /** Dựng lệnh Game Mode chuẩn Android 12+ (`cmd game mode`). */
     fun buildGameModeCommand(pkg: String, mode: String, sdkInt: Int): String? {
@@ -533,6 +621,126 @@ object ShizukuShell {
             if (origUser != null) {
                 buildRestoreRefreshRateCommand("user_refresh_rate", origUser)?.let { add(it) }
                     ?: return Result.failure(IllegalArgumentException("Giá trị user_refresh_rate gốc không hợp lệ: $origUser"))
+            }
+        }
+        if (cmds.isEmpty()) return Result.success("OK")
+        return exec(cmds.joinToString(" && ")).mapCatching { checkNoErrorOutput(it) }
+    }
+
+    // ---- MIUI / HyperOS Performance Mode (POWER_PERFORMANCE_MODE_OPEN / speed_mode) ----
+
+    fun parseSystemBinarySetting(output: String): String? {
+        val raw = output.trim().lines().firstOrNull()?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return ""
+        return if (BINARY_SETTING_REGEX.matches(raw)) raw else null
+    }
+
+    fun buildRestoreSystemBinaryCommand(key: String, originalValue: String): String? {
+        if (key !in VALID_MIUI_PERF_KEYS) return null
+        if (originalValue.isEmpty()) return "settings delete system $key"
+        return if (BINARY_SETTING_REGEX.matches(originalValue)) {
+            "settings put system $key $originalValue"
+        } else {
+            null
+        }
+    }
+
+    suspend fun readMiuiPerfSetting(key: String): Result<String> {
+        if (key !in VALID_MIUI_PERF_KEYS) {
+            return Result.failure(IllegalArgumentException("Key hiệu suất MIUI không hợp lệ: $key"))
+        }
+        return exec("settings get system $key").mapCatching { out ->
+            parseSystemBinarySetting(out)
+                ?: throw IllegalStateException("Output $key không hợp lệ: '$out'")
+        }
+    }
+
+    suspend fun setMiuiPerformanceMode(enabled: Boolean): Result<String> {
+        val balanced = if (enabled) 0 else 1
+        val perf = if (enabled) 1 else 0
+        return exec(
+            "settings put system POWER_BALANCED_MODE_OPEN $balanced && " +
+                "settings put system POWER_PERFORMANCE_MODE_OPEN $perf && " +
+                "settings put system speed_mode $perf"
+        ).mapCatching { checkNoErrorOutput(it) }
+    }
+
+    suspend fun restoreMiuiPerformanceMode(
+        origPowerBalanced: String?,
+        origPowerPerf: String?,
+        origSpeed: String?
+    ): Result<String> {
+        val cmds = buildList {
+            if (origPowerBalanced != null) {
+                buildRestoreSystemBinaryCommand("POWER_BALANCED_MODE_OPEN", origPowerBalanced)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_BALANCED_MODE_OPEN gốc không hợp lệ: $origPowerBalanced"))
+            }
+            if (origPowerPerf != null) {
+                buildRestoreSystemBinaryCommand("POWER_PERFORMANCE_MODE_OPEN", origPowerPerf)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_PERFORMANCE_MODE_OPEN gốc không hợp lệ: $origPowerPerf"))
+            }
+            if (origSpeed != null) {
+                buildRestoreSystemBinaryCommand("speed_mode", origSpeed)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị speed_mode gốc không hợp lệ: $origSpeed"))
+            }
+        }
+        if (cmds.isEmpty()) return Result.success("OK")
+        return exec(cmds.joinToString(" && ")).mapCatching { checkNoErrorOutput(it) }
+    }
+
+    // ---- UI Blurs & Animation Scales ----
+
+    fun parseUiEffectSetting(output: String): String? {
+        val raw = output.trim().lines().firstOrNull()?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return ""
+        return if (UI_EFFECT_VALUE_REGEX.matches(raw)) raw else null
+    }
+
+    fun buildRestoreUiEffectCommand(key: String, originalValue: String): String? {
+        if (key !in VALID_UI_EFFECT_KEYS) return null
+        if (originalValue.isEmpty()) return "settings delete global $key"
+        return if (UI_EFFECT_VALUE_REGEX.matches(originalValue)) {
+            "settings put global $key $originalValue"
+        } else {
+            null
+        }
+    }
+
+    suspend fun readUiEffectSetting(key: String): Result<String> {
+        if (key !in VALID_UI_EFFECT_KEYS) {
+            return Result.failure(IllegalArgumentException("Key hiệu ứng UI không hợp lệ: $key"))
+        }
+        return exec("settings get global $key").mapCatching { out ->
+            parseUiEffectSetting(out)
+                ?: throw IllegalStateException("Output $key không hợp lệ: '$out'")
+        }
+    }
+
+    suspend fun applyReducedUiEffects(): Result<String> = exec(
+        "settings put global disable_window_blurs 1 && " +
+            "settings put global window_animation_scale 0 && " +
+            "settings put global transition_animation_scale 0 && " +
+            "settings put global animator_duration_scale 0"
+    ).mapCatching { checkNoErrorOutput(it) }
+
+    suspend fun restoreUiEffects(
+        origBlur: String?,
+        origWindowAnim: String?,
+        origTransitionAnim: String?,
+        origAnimator: String?
+    ): Result<String> {
+        val pairs = listOf(
+            "disable_window_blurs" to origBlur,
+            "window_animation_scale" to origWindowAnim,
+            "transition_animation_scale" to origTransitionAnim,
+            "animator_duration_scale" to origAnimator
+        )
+        val cmds = buildList {
+            for ((key, orig) in pairs) {
+                if (orig != null) {
+                    buildRestoreUiEffectCommand(key, orig)?.let { add(it) }
+                        ?: return Result.failure(IllegalArgumentException("Giá trị $key gốc không hợp lệ: $orig"))
+                }
             }
         }
         if (cmds.isEmpty()) return Result.success("OK")

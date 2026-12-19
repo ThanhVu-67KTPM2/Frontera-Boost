@@ -4,21 +4,26 @@ import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
 import com.optimizer.gameboost.GameBoostApp
+import com.optimizer.gameboost.R
 import com.optimizer.gameboost.data.ProfileRepositoryImpl
 import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.engine.ProfileEngineImpl
 import com.optimizer.gameboost.engine.SnapshotStore as EngineSnapshotStore
+import com.optimizer.gameboost.shizuku.ShizukuShell
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service theo dõi game qua UsageStatsManager (poll mỗi 2.5s).
@@ -33,6 +38,7 @@ class GameMonitorService : Service() {
     private var hasCompletedInitialPoll = false
     private var pollJob: Job? = null
     private var foregroundStarted = false
+    private val trimBusy = AtomicBoolean(false)
     private lateinit var settings: SettingsStore
     private lateinit var engine: ProfileEngineImpl
 
@@ -42,12 +48,19 @@ class GameMonitorService : Service() {
         private const val POLL_MS = 4000L
         private const val ROLLBACK_TIMEOUT_MS = 30_000L
         const val ACTION_STOP = "com.optimizer.gameboost.monitor.ACTION_STOP"
+        const val ACTION_TRIM_RAM = "com.optimizer.gameboost.monitor.ACTION_TRIM_RAM"
 
         @Volatile
         private var isRunning = false
 
         @Volatile
         private var startPending = false
+
+        fun hasUsageAccess(context: Context): Boolean = runCatching {
+            val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName) ==
+                AppOpsManager.MODE_ALLOWED
+        }.getOrDefault(false)
 
         fun start(context: Context) {
             startPending = true
@@ -104,9 +117,20 @@ class GameMonitorService : Service() {
         ensureForeground()
     }
 
-    private fun ensureForeground(): Boolean {
-        if (foregroundStarted) return true
-        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun buildNotification(contentText: String? = null): Notification {
+        val trimIntent = Intent(this, GameMonitorService::class.java).setAction(ACTION_TRIM_RAM)
+        val trimPendingIntent = PendingIntent.getService(
+            this,
+            NOTIF_ID,
+            trimIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val trimAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_boost_tile),
+            "Xả RAM nhanh",
+            trimPendingIntent
+        ).build()
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
@@ -114,7 +138,16 @@ class GameMonitorService : Service() {
         }.setContentTitle("Frontera Boost đang theo dõi phiên chơi")
             .setSmallIcon(android.R.drawable.ic_menu_info_details)
             .setOngoing(true)
-            .build()
+            .addAction(trimAction)
+        if (!contentText.isNullOrBlank()) {
+            builder.setContentText(contentText)
+        }
+        return builder.build()
+    }
+
+    private fun ensureForeground(): Boolean {
+        if (foregroundStarted) return true
+        val notif = buildNotification()
         foregroundStarted = try {
             startForeground(NOTIF_ID, notif)
             true
@@ -139,6 +172,9 @@ class GameMonitorService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_TRIM_RAM) {
+            scope.launch { performQuickRamTrim() }
+        }
         if (pollJob?.isActive == true) return START_NOT_STICKY
         pollJob = scope.launch {
             while (isActive) {
@@ -153,6 +189,44 @@ class GameMonitorService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private suspend fun performQuickRamTrim() {
+        if (!trimBusy.compareAndSet(false, true)) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (!ShizukuShell.isAvailable() || !ShizukuShell.hasPermission()) {
+                nm?.notify(NOTIF_ID, buildNotification("Shizuku chưa sẵn sàng để xả RAM"))
+                return
+            }
+            val app = applicationContext
+            val repo = ProfileRepositoryImpl(app)
+            val restrictPkgs = repo.restrictList().first()
+                .filter { ShizukuShell.isSafeToRestrict(it, packageManager) }
+            val trackedGames = (
+                SettingsStore.DEFAULT_GAMES.toSet() -
+                    settings.removedGamesFlow.first() +
+                    settings.customGamesFlow.first()
+                ) + listOfNotNull(engine.activeGame.value)
+            var count = 0
+            for (pkg in restrictPkgs) {
+                if (pkg !in trackedGames && ShizukuShell.trimBackgroundRam(pkg).isSuccess) {
+                    count++
+                }
+            }
+            val restrictSet = restrictPkgs.toSet()
+            val cachedPkgs = ShizukuShell.queryCachedPackages().getOrNull().orEmpty()
+                .filter { pkg ->
+                    pkg !in restrictSet &&
+                        ShizukuShell.isSafeForAutoCachedTrim(pkg, packageManager, trackedGames)
+                }
+            if (ShizukuShell.trimSafeCachedMemory(cachedPkgs, includeCacheTrim = true).isSuccess) {
+                count += cachedPkgs.size
+            }
+            nm?.notify(NOTIF_ID, buildNotification("Vừa xả RAM nền an toàn ($count app)"))
+        } finally {
+            trimBusy.set(false)
+        }
     }
 
     private suspend fun tick() {
@@ -203,11 +277,7 @@ class GameMonitorService : Service() {
         }
     }
 
-    private fun hasUsageAccess(): Boolean = runCatching {
-        val appOps = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-        appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) ==
-            AppOpsManager.MODE_ALLOWED
-    }.getOrDefault(false)
+    private fun hasUsageAccess(): Boolean = hasUsageAccess(this)
 
     private fun queryForegroundPackage(): String? {
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
