@@ -20,6 +20,8 @@ data class Snapshot(
     val apps: List<AppSnapshot>,
     /** true = đã/sẽ đổi downscale của game, cần reset khi rollback. */
     val downscaleApplied: Boolean,
+    /** Backend downscale đã dùng ("legacy_cmd", "game_overlay", "cmd_game_set"); null với Snapshot cũ. */
+    val downscaleBackend: String? = null,
     /** Phiên bản schema để các snapshot cũ vẫn có thể được nâng cấp về sau. */
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     /** Giá trị zen_mode gốc trước khi bật DND; null nếu chưa đổi DND hoặc snapshot cũ. */
@@ -44,6 +46,9 @@ data class Snapshot(
     val fpsCapApplied: Boolean = false,
     /** true = đã bật chế độ hiệu suất MIUI (`POWER_PERFORMANCE_MODE_OPEN` / `speed_mode`). */
     val miuiPerfApplied: Boolean = false,
+    /** Original OEM state is keyed by adapter ID; defaults preserve decoding of existing snapshots. */
+    val oemPerfAdapterId: String? = null,
+    val oemPerfOriginalState: Map<String, String> = emptyMap(),
     /** Giá trị gốc `POWER_BALANCED_MODE_OPEN` ("" = xóa khi khôi phục; null = không đụng). */
     val origPowerBalancedMode: String? = null,
     /** Giá trị gốc `POWER_PERFORMANCE_MODE_OPEN` ("" = xóa khi khôi phục; null = không đụng). */

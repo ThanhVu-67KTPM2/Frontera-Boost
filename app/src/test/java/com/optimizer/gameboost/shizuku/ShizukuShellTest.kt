@@ -43,6 +43,7 @@ class ShizukuShellTest {
         assertFalse(ShizukuShell.isSafe("com.acme.vnid.app"))
         assertFalse(ShizukuShell.isSafe("com.zing.zalo"))
         assertFalse(ShizukuShell.isSafe("com.facebook.orca"))
+        assertFalse(ShizukuShell.isSafe("com.facebook.services"))
         // Opaque core & finance/wallet identifiers must also be blocked
         assertFalse(ShizukuShell.isSafe("com.android.contacts"))
         assertFalse(ShizukuShell.isSafe("com.google.android.contacts"))
@@ -491,5 +492,80 @@ class ShizukuShellTest {
             ),
             top
         )
+    }
+
+    @Test
+    fun buildCmdGameSetCommand_checksSdkValidationAndReset() {
+        assertNull(ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "0.8", 90, 33))
+        assertEquals(
+            "cmd game set --mode performance --downscale 0.8 --fps 90 com.dts.freefireth",
+            ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "0.8", 90, 34)
+        )
+        assertEquals(
+            "cmd game set --mode performance --downscale 0.75 com.dts.freefireth",
+            ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "0.75", null, 36)
+        )
+        assertEquals(
+            "cmd game set --mode performance --fps 60 com.dts.freefireth",
+            ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "disable", 60, 37)
+        )
+        assertEquals(
+            "cmd game reset com.dts.freefireth",
+            ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", null, null, 35)
+        )
+        assertNull(ShizukuShell.buildCmdGameSetCommand("bad pkg", "0.8", 90, 34))
+        assertNull(ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "1.5", 90, 34))
+        assertNull(ShizukuShell.buildCmdGameSetCommand("com.dts.freefireth", "0.8", 10, 34))
+    }
+
+    @Test
+    fun parseDownscaleState_supportsAndroid12To17Formats() {
+        val pkg = "com.garena.ffvn"
+        val android14ListModes = """
+            $pkg:
+              mode: performance (2)
+              downscaleFactor=0.75
+        """.trimIndent()
+        assertEquals("APPLIED:0.75", ShizukuShell.parseDownscaleState(android14ListModes, pkg))
+
+        val android16Disabled = """
+            $pkg:
+              mode: standard
+              downscale: disabled
+        """.trimIndent()
+        assertEquals("NOT_APPLIED", ShizukuShell.parseDownscaleState(android16Disabled, pkg))
+    }
+
+    @Test
+    fun parseCachedTrimPackages_supportsAndroid11To17LruSpacing() {
+        val lru = """
+              #12: cch+5 CAC ---- 1001:com.example.reader/u0a120
+              #11: cch CEM 1002:com.example.notes:bg/u0a121
+              #10: cch+ 10 CEM ---- 1003:com.example.music/u0a122
+        """.trimIndent()
+        assertEquals(
+            listOf("com.example.reader", "com.example.notes", "com.example.music"),
+            ShizukuShell.parseCachedTrimPackages(lru)
+        )
+    }
+
+    @Test
+    fun buildRestoreMiuiPerformanceCommand_resetsPerfAndSpeedBeforeBalancedAndDefaultsEmpty() {
+        val ordered = ShizukuShell.buildRestoreMiuiPerformanceCommand("1", "0", "0").getOrNull()
+        assertEquals(
+            "settings put system POWER_PERFORMANCE_MODE_OPEN 0 && " +
+                "settings put system speed_mode 0 && " +
+                "settings put system POWER_BALANCED_MODE_OPEN 1",
+            ordered
+        )
+        val defaulted = ShizukuShell.buildRestoreMiuiPerformanceCommand("", "", "").getOrNull()
+        assertEquals(ordered, defaulted)
+        assertTrue(ShizukuShell.buildRestoreMiuiPerformanceCommand("1", "invalid", "0").isFailure)
+    }
+
+    @Test
+    fun isPackageRunning_rejectsInvalidPackageName() = runBlocking {
+        assertFalse(ShizukuShell.isPackageRunning("bad pkg"))
+        assertFalse(ShizukuShell.isPackageRunning("com.example.app;id"))
     }
 }

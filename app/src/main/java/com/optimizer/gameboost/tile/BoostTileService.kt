@@ -1,5 +1,6 @@
 package com.optimizer.gameboost.tile
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -126,14 +127,27 @@ class BoostTileService : TileService() {
         }
 
         val selectedGame = withContext(Dispatchers.IO) { settings.selectedGameFlow.first() }
-        if (selectedGame.isBlank()) {
+        val trackedGames = withContext(Dispatchers.IO) {
+            (SettingsStore.DEFAULT_GAMES.toSet() - settings.removedGamesFlow.first()) +
+                settings.customGamesFlow.first()
+        }
+        val runningGame = withContext(Dispatchers.IO) {
+            when {
+                selectedGame.isNotBlank() && ShizukuShell.isPackageRunning(selectedGame) -> selectedGame
+                else -> trackedGames.firstOrNull { ShizukuShell.isPackageRunning(it) }
+            }
+        }
+        val targetGame = runningGame ?: selectedGame
+        val gameAlreadyRunning = runningGame != null
+        if (targetGame.isBlank()) {
             openMainApp()
             refreshTileState()
             return
         }
 
         try {
-            val res = engine.enterGame(selectedGame)
+            // Nếu game đã đang chạy: KHÔNG áp downscale/overlay và KHÔNG relaunch để tránh reset game về màn hình đầu.
+            val res = engine.enterGame(targetGame, applyDownscale = !gameAlreadyRunning)
             if (res.isFailure) {
                 Toast.makeText(app, "Không bật được: ${res.exceptionOrNull()?.message}", Toast.LENGTH_SHORT).show()
                 refreshTileState()
@@ -144,7 +158,11 @@ class BoostTileService : TileService() {
                 runCatching { GameMonitorService.start(app) }
             }
             refreshTileState()
-            launchGameFromTile(selectedGame)
+            if (gameAlreadyRunning) {
+                Toast.makeText(app, "Đã Boost ${resolveLabel(targetGame)} (giữ nguyên game đang mở)", Toast.LENGTH_SHORT).show()
+            } else {
+                launchGameFromTile(targetGame)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -153,6 +171,7 @@ class BoostTileService : TileService() {
         }
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private suspend fun launchGameFromTile(gamePkg: String) {
         val launchIntent = packageManager.getLaunchIntentForPackage(gamePkg)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -179,6 +198,7 @@ class BoostTileService : TileService() {
         ShizukuShell.launchApp(gamePkg, component)
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openMainApp() {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -39,6 +39,12 @@ class SettingsStoreTest {
             val field = unsafeClass.getDeclaredField("theUnsafe")
             field.isAccessible = true
             val unsafe = field.get(null)
+            // Khớp minSdk = 30 để DataStore trên Windows JVM dùng Files.move (API 26+) thay vì File.renameTo.
+            val sdkIntField = android.os.Build.VERSION::class.java.getField("SDK_INT")
+            val staticFieldBase = unsafeClass.getMethod("staticFieldBase", java.lang.reflect.Field::class.java).invoke(unsafe, sdkIntField)
+            val staticFieldOffset = unsafeClass.getMethod("staticFieldOffset", java.lang.reflect.Field::class.java).invoke(unsafe, sdkIntField) as Long
+            unsafeClass.getMethod("putInt", Any::class.java, Long::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                .invoke(unsafe, staticFieldBase, staticFieldOffset, 30)
             val allocateInstance = unsafeClass.getMethod("allocateInstance", Class::class.java)
             val ctx = allocateInstance.invoke(unsafe, FakeContext::class.java) as FakeContext
             ctx.testFilesDir = tempDir

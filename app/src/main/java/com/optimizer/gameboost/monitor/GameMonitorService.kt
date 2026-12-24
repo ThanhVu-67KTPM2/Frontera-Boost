@@ -62,9 +62,15 @@ class GameMonitorService : Service() {
                 AppOpsManager.MODE_ALLOWED
         }.getOrDefault(false)
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean {
             startPending = true
-            context.startForegroundService(Intent(context, GameMonitorService::class.java))
+            return try {
+                context.startForegroundService(Intent(context, GameMonitorService::class.java))
+                true
+            } catch (_: Throwable) {
+                startPending = false
+                false
+            }
         }
 
         /** Dừng service êm qua ACTION_STOP sau khi FGS hoàn tất startForeground, tránh ForegroundServiceDidNotStartInTimeException. */
@@ -294,6 +300,22 @@ class GameMonitorService : Service() {
             }
         }
         return lastPkg
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        pollJob?.cancel()
+        pollJob = null
+        if (engine.isGaming.value) {
+            val e = engine
+            rollbackScope.launch {
+                try {
+                    withTimeoutOrNull(ROLLBACK_TIMEOUT_MS) { e.exitGame() }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     override fun onDestroy() {

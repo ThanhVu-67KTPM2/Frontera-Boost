@@ -13,6 +13,8 @@ import android.util.Log
 import android.util.LruCache
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -32,6 +34,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.horizontalScroll
@@ -87,6 +92,7 @@ import com.optimizer.gameboost.data.SettingsStore
 import com.optimizer.gameboost.data.ProfileRepositoryImpl
 import com.optimizer.gameboost.data.profileDataStore
 import kotlinx.coroutines.flow.map
+import com.optimizer.gameboost.engine.DeviceCapabilities
 import com.optimizer.gameboost.engine.ProfileEngineImpl
 import com.optimizer.gameboost.engine.Telemetry
 import com.optimizer.gameboost.engine.TelemetryProviderImpl
@@ -178,10 +184,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        @Suppress("DEPRECATION")
-        window.statusBarColor = android.graphics.Color.parseColor("#121215")
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = android.graphics.Color.parseColor("#121215")
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         settings = SettingsStore(this)
         profileRepo = ProfileRepositoryImpl(applicationContext)
         supportedRefreshRates = ProfileEngineImpl.readSupportedRefreshRates(this)
@@ -233,6 +239,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            val capabilities = remember { DeviceCapabilities.current() }
             val activeGame by engine.activeGame.collectAsStateWithLifecycle()
             val profileEnabled by engine.isGaming.collectAsStateWithLifecycle()
             val recentLogs by engine.logs.collectAsStateWithLifecycle()
@@ -323,6 +330,7 @@ class MainActivity : ComponentActivity() {
                             .fillMaxSize()
                             .background(crimsonBg)
                             .verticalScroll(rememberScrollState())
+                            .windowInsetsPadding(WindowInsets.safeDrawing)
                             .padding(horizontal = 16.dp, vertical = 16.dp),
                         horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -420,7 +428,7 @@ class MainActivity : ComponentActivity() {
                                         Text(if (compiling) "Đang biên dịch…" else "Biên dịch an toàn (speed-profile)", color = crimsonText)
                                     }
                                     Text("Chỉ chạy khi pin trên 50% và nhiệt độ dưới 37°C.", style = MaterialTheme.typography.bodySmall, color = crimsonMuted)
-                                    val isXiaomiDevice = remember { ProfileEngineImpl.isXiaomiDevice() }
+                                    val isXiaomiDevice = capabilities.isXiaomi
                                     OutlinedButton(onClick = ::runMiuiDiagnostics, enabled = shizukuReady && !diagnosing, modifier = Modifier.fillMaxWidth(), border = BorderStroke(1.dp, crimsonBorder)) {
                                         Text(
                                             when {
@@ -592,6 +600,7 @@ class MainActivity : ComponentActivity() {
                                         listOf("0.5", "0.6", "0.7", "0.75", "0.8", "0.85", "disable").forEach { ratio ->
                                             FilterChip(
                                                 selected = effectiveDownscale == ratio,
+                                                enabled = capabilities.supportsDownscale,
                                                 onClick = {
                                                     val pkg = selectedGame
                                                     gameDownscales = gameDownscales + (pkg to ratio)
@@ -627,8 +636,11 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     Text(
-                                        if (realDownscale == "NOT_APPLIED") "Downscale hệ thống: Chưa áp dụng (chạm tỉ lệ ở trên để áp trước khi mở game)"
-                                        else "Downscale hệ thống: $realDownscale",
+                                        when {
+                                            !capabilities.supportsDownscale -> "Downscale & Game Mode yêu cầu Android 12+"
+                                            realDownscale == "NOT_APPLIED" -> "Downscale hệ thống: Chưa áp dụng (chạm tỉ lệ ở trên để áp trước khi mở game)"
+                                            else -> "Downscale hệ thống: $realDownscale"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = crimsonMuted
                                     )
@@ -715,7 +727,7 @@ class MainActivity : ComponentActivity() {
                                             presetChip(
                                                 label = "Game Mode hiệu năng",
                                                 selected = currentPreset.performanceGameMode,
-                                                enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+                                                enabled = capabilities.supportsGameMode,
                                                 modifier = Modifier.weight(1f)
                                             ) {
                                                 updatePreset(selectedGame) { it.copy(performanceGameMode = !it.performanceGameMode) }
@@ -796,7 +808,7 @@ class MainActivity : ComponentActivity() {
                                             style = MaterialTheme.typography.bodySmall,
                                             color = crimsonMuted
                                         )
-                                        val fpsSdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                                        val fpsSdkSupported = capabilities.supportsFpsCap
                                         val fpsChoices = remember(maxHz) {
                                             GameProfilePreset.FPS_OPTIONS.filter { it <= maxHz.coerceAtLeast(60) }
                                         }
@@ -1260,7 +1272,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshPermissions() {
         usageGranted = hasUsageAccess()
-        notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        notifGranted = !DeviceCapabilities.current().supportsPostNotificationsRuntime ||
             checkSelfPermission(NOTIFICATION_PERMISSION) == PackageManager.PERMISSION_GRANTED
     }
 
@@ -1280,12 +1292,12 @@ class MainActivity : ComponentActivity() {
         else refreshShizuku()
     }
 
-    private fun startMonitor(): Boolean = try {
-        GameMonitorService.start(this)
-        true
-    } catch (t: Throwable) {
-        status = "Không khởi động được dịch vụ theo dõi nền: ${t.message ?: t.javaClass.simpleName}"
-        false
+    private fun startMonitor(): Boolean {
+        val started = GameMonitorService.start(this)
+        if (!started) {
+            status = "Không khởi động được dịch vụ theo dõi nền (hệ thống chặn chạy nền)"
+        }
+        return started
     }
 
     private fun toggleProfile() {
@@ -1424,7 +1436,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val r = MiuiDiagnostics.diagnose(game)
-                val isXiaomi = ProfileEngineImpl.isXiaomiDevice()
+                val isXiaomi = DeviceCapabilities.current().isXiaomi
                 miuiReport = buildList {
                     if (isXiaomi) {
                         add("MIUIOP 10021 (Tự khởi chạy): ${fmtDiag(r.appOp10021)}")

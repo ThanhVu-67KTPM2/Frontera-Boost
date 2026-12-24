@@ -3,10 +3,11 @@
 Ứng dụng Android tối ưu hiệu năng chơi game chạy qua quyền `shell` của **Shizuku / Shizuku-Next** (không cần Root, có Safety Whitelist bảo vệ hệ thống/ngân hàng/nhắn tin và Snapshot Rollback).
 
 ## Tổng quan kỹ thuật
-- **Ngôn ngữ & UI:** Kotlin + Jetpack Compose (Material 3, Dark Theme)
-- **Android SDK:** `minSdk = 30`, `targetSdk = 34`, `compileSdk = 34` (JDK 17)
+- **Phiên bản:** `v1.0.0` (`versionCode = 2`)
+- **Ngôn ngữ & UI:** Kotlin 2.1.20 + Jetpack Compose (Material 3, Dark Theme, Edge-to-Edge)
+- **Android SDK:** `minSdk = 30`, `targetSdk = 36`, `compileSdk = 36` (JDK 17, AGP 8.13.2, Gradle 8.13)
 - **Đặc quyền:** `dev.rikka.shizuku:api` & `dev.rikka.shizuku:provider` (`13.1.5`)
-- **Lưu trữ & trạng thái:** Jetpack DataStore Preferences + Kotlinx Serialization
+- **Lưu trữ & trạng thái:** Jetpack DataStore Preferences (`1.1.7`, tương thích **16 KB page size**) + Kotlinx Serialization
 
 ---
 
@@ -34,6 +35,22 @@
 
 ---
 
+## Ma trận tương thích Android 11 → Android 17
+
+| Tính năng | Android 11 (API 30) | Android 12–12L (API 31–32) | Android 13 (API 33) | Android 14–17 (API 34–37) |
+| :--- | :---: | :---: | :---: | :---: |
+| Siết nền, xả RAM sâu, DND + chặn pop-up, Auto-Sync | ✅ | ✅ | ✅ | ✅ |
+| Tắt mờ & hiệu ứng UI / Khóa Hz (nếu ROM hỗ trợ) | ✅ | ✅ | ✅ | ✅ |
+| `Game Mode` hiệu năng (`cmd game mode`) | ❌ (ẩn/tắt) | ✅ | ✅ | ✅ |
+| Downscale độ phân giải | ❌ (ẩn/tắt) | ✅ (`cmd game downscale`) | ✅ (`game_overlay`) | ✅ (`cmd game set` / fallback `game_overlay`) |
+| Trần FPS hệ thống | ❌ (ẩn/tắt) | ❌ | ✅ (`game_overlay`) | ✅ (`cmd game set` / fallback `game_overlay`) |
+| `POST_NOTIFICATIONS` runtime | Không cần | Không cần | ✅ | ✅ |
+| Edge-to-Edge, Predictive Back, FGS `onTimeout` | ✅ | ✅ | ✅ | ✅ |
+| Native lib **16 KB page size** | ✅ | ✅ | ✅ | ✅ |
+| OEM Performance Adapter | Xiaomi/HyperOS (`POWER_*` / `speed_mode`) · Generic Android (chỉ dùng `cmd game mode` chuẩn) | | | |
+
+---
+
 ## Safety Whitelist
 App chặn tuyệt đối mọi thao tác siết/xả RAM/downscale lên:
 - **Hệ thống & MIUI cốt lõi:** `android`, `com.android.systemui`, `com.android.settings`, `com.miui.home`, `com.miui.securitycenter`, `com.miui.powerkeeper`, `com.xiaomi.xmsf`, `com.xiaomi.joyose`, v.v.
@@ -47,8 +64,8 @@ App chặn tuyệt đối mọi thao tác siết/xả RAM/downscale lên:
 
 ### Yêu cầu môi trường
 - **JDK 17**
-- **Android SDK Platform 34** + Build-Tools tương thích
-- **Android Studio** (Jellyfish/Koala trở lên) hoặc Gradle CLI qua wrapper có sẵn
+- **Android SDK Platform 36** + Build-Tools `36.0.0` (hoặc tương thích)
+- **Android Studio** (Meerkat/Narwhal trở lên) hoặc Gradle CLI qua wrapper có sẵn
 
 ### Các bước build (Windows PowerShell / CMD)
 ```powershell

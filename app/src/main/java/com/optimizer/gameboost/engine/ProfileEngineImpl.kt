@@ -106,6 +106,9 @@ class ProfileEngineImpl(
             restoreRefreshRate(origMin, origPeak)
         suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
             Result.success("OK")
+        suspend fun probeCmdGameSetSupport(sdkInt: Int): Boolean = false
+        suspend fun applyCmdGameSet(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
+            Result.failure(UnsupportedOperationException("cmd game set not configured"))
         suspend fun readDownscaleState(pkg: String): Result<String>
         suspend fun readMiuiPerfSetting(key: String): Result<String> =
             Result.failure(UnsupportedOperationException("MIUI perf not configured"))
@@ -138,11 +141,9 @@ class ProfileEngineImpl(
         private const val MAX_LOG_LINES = 200
         private const val SDK_S = 31
         private const val SDK_TIRAMISU = 33
+        private const val SDK_UPSIDE_DOWN_CAKE = 34
 
-        fun isXiaomiDevice(): Boolean = runCatching {
-            val brand = (Build.MANUFACTURER.orEmpty() + " " + Build.BRAND.orEmpty()).lowercase()
-            brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
-        }.getOrDefault(false)
+        fun isXiaomiDevice(): Boolean = DeviceCapabilities.current().isXiaomi
 
         fun readSupportedRefreshRates(context: Context): List<Int> = runCatching {
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -328,7 +329,18 @@ class ProfileEngineImpl(
         }
         val supportedRates = runCatching { supportedRefreshRatesProvider() }.getOrDefault(listOf(60))
         val targetRefreshHz = GameProfilePreset.resolveRefreshRateHz(preset.refreshRateMode, supportedRates)
+        val currentSdk = sdkIntProvider()
         val isXiaomi = runCatching { isXiaomiProvider() }.getOrDefault(false)
+        val supportsCmdGameSet = if (applyDownscale && currentSdk >= SDK_UPSIDE_DOWN_CAKE) {
+            runCatching { withContext(Dispatchers.IO) { shell.probeCmdGameSetSupport(currentSdk) } }.getOrDefault(false)
+        } else {
+            false
+        }
+        val capabilities = DeviceCapabilities(
+            sdkInt = currentSdk,
+            oemFamily = if (isXiaomi) DeviceCapabilities.OemFamily.XIAOMI else DeviceCapabilities.OemFamily.OTHER,
+            supportsCmdGameSet = supportsCmdGameSet
+        )
         val minRrRes: Result<String>? = if (targetRefreshHz != null) {
             withContext(Dispatchers.IO) { shell.readRefreshRateSetting("min_refresh_rate") }
         } else {
@@ -351,30 +363,18 @@ class ProfileEngineImpl(
         val readOrigMinRr: String? = if (canChangeRefreshRate) minRrRes?.getOrNull() else null
         val readOrigPeakRr: String? = if (canChangeRefreshRate) peakRrRes?.getOrNull() else null
         val readOrigUserRr: String? = if (canChangeRefreshRate && isXiaomi) userRrRes?.getOrNull() else null
-        val canChangeMiuiPerf = preset.performanceGameMode && isXiaomi
-        val powerBalancedRes: Result<String>? = if (canChangeMiuiPerf) {
-            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_BALANCED_MODE_OPEN") }
+        val oemPerfAdapter: OemPerformanceAdapter = if (capabilities.isXiaomi) {
+            XiaomiPerformanceAdapter(shell)
         } else {
-            null
+            GenericNoOpAdapter()
         }
-        val powerPerfRes: Result<String>? = if (canChangeMiuiPerf) {
-            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_PERFORMANCE_MODE_OPEN") }
-        } else {
-            null
-        }
-        val speedModeRes: Result<String>? = if (canChangeMiuiPerf) {
-            withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("speed_mode") }
-        } else {
-            null
-        }
-        val canApplyMiuiPerf = canChangeMiuiPerf &&
-            powerBalancedRes?.isSuccess == true &&
-            powerPerfRes?.isSuccess == true &&
-            speedModeRes?.isSuccess == true
-        val readOrigPowerBalanced: String? = if (canApplyMiuiPerf) powerBalancedRes?.getOrNull() else null
-        val readOrigPowerPerf: String? = if (canApplyMiuiPerf) powerPerfRes?.getOrNull() else null
-        val readOrigSpeedMode: String? = if (canApplyMiuiPerf) speedModeRes?.getOrNull() else null
-
+        val oemPerfOriginal = if (preset.performanceGameMode && capabilities.isXiaomi) {
+            withContext(Dispatchers.IO) { oemPerfAdapter.readOriginalState() }.getOrNull()
+        } else null
+        val canApplyMiuiPerf = oemPerfOriginal != null
+        val readOrigPowerBalanced = oemPerfOriginal?.get("POWER_BALANCED_MODE_OPEN")
+        val readOrigPowerPerf = oemPerfOriginal?.get("POWER_PERFORMANCE_MODE_OPEN")
+        val readOrigSpeedMode = oemPerfOriginal?.get("speed_mode")
         val wantUiEffects = preset.reduceUiEffects
         val blurRes: Result<String>? = if (wantUiEffects) {
             withContext(Dispatchers.IO) { shell.readUiEffectSetting("disable_window_blurs") }
@@ -503,13 +503,19 @@ class ProfileEngineImpl(
         }
         _networkScanBlocked.value = wifiBlocked || bleBlocked
 
-        // 5. Downscale theo SDK và kiểm tra trạng thái thật qua readDownscaleState.
+        // 5. Downscale theo SDK/capability và kiểm tra trạng thái thật qua readDownscaleState.
         // Trên Android 12+, `cmd game downscale` ép PlatformCompat KILL UID tiến trình game đang chạy,
         // nên tuyệt đối bỏ qua nếu game đang chạy ở chế độ tự nhận diện hoặc đã ở đúng tỉ lệ cần thiết.
         val ratio = runCatching { downscaleRatioProvider(gamePkg) }.getOrNull()
             ?.trim()?.ifBlank { null } ?: DOWNSCALE_RATIO
+        val targetFps = preset.targetFps?.takeIf { it in 30..240 }
         var dsApplied = false
-        val existingState = withContext(Dispatchers.IO) { shell.readDownscaleState(gamePkg) }.getOrNull()
+        var gmApplied = false
+        var fpsCapResult: Int? = null
+        var usedCmdGameSet = false
+        val existingState = if (capabilities.supportsDownscale) {
+            withContext(Dispatchers.IO) { shell.readDownscaleState(gamePkg) }.getOrNull()
+        } else null
         if (!applyDownscale) {
             if (existingState != null && existingState.startsWith("APPLIED")) {
                 dsApplied = true
@@ -517,11 +523,13 @@ class ProfileEngineImpl(
                 snapshots.save(snapshot)
             }
             log("Giữ nguyên downscale hiện tại của $gamePkg (${existingState ?: "chưa áp dụng"}) vì game đang chạy")
+        } else if (!capabilities.supportsDownscale) {
+            log("Bỏ qua downscale $gamePkg: thiết bị SDK $currentSdk yêu cầu Android 12+")
         } else if (ratio == "disable") {
             if (existingState == "NOT_APPLIED") {
                 log("downscale $gamePkg -> đã ở độ phân giải gốc (bỏ qua lệnh tránh kill game)")
             } else {
-                val ds = withContext(Dispatchers.IO) { shell.downscale(gamePkg, "disable", sdkIntProvider()) }
+                val ds = withContext(Dispatchers.IO) { shell.downscale(gamePkg, "disable", currentSdk) }
                 log("downscale $gamePkg -> Gốc: ${if (ds.isSuccess) "OK" else "LỖI: ${ds.exceptionOrNull()?.message}"}")
             }
         } else {
@@ -540,23 +548,54 @@ class ProfileEngineImpl(
             } else {
                 // Đánh dấu downscaleApplied TRƯỚC khi chạy lệnh để rollbackAll() (khôi phục nguyên bản) có thể reset.
                 // Khi thoát phiên bình thường (exitGame), downscale được GIỮ NGUYÊN để lần mở game kế tiếp ăn đúng tỉ lệ.
-                snapshot = snapshot.copy(downscaleApplied = true)
+                val backend = when {
+                    capabilities.supportsCmdGameSet -> "cmd_game_set"
+                    capabilities.supportsGameOverlay -> "game_overlay"
+                    else -> "legacy_cmd"
+                }
+                snapshot = snapshot.copy(downscaleApplied = true, downscaleBackend = backend)
                 snapshots.save(snapshot)
-                val sdkForDownscale = sdkIntProvider()
-                val ds = withContext(Dispatchers.IO) { shell.downscale(gamePkg, ratio, sdkForDownscale) }
+                val cmdSetRes = if (capabilities.supportsCmdGameSet) {
+                    val fpsForSet = if (capabilities.supportsFpsCap) targetFps else null
+                    withContext(Dispatchers.IO) {
+                        shell.applyCmdGameSet(gamePkg, ratio, fpsForSet, currentSdk)
+                    }
+                } else null
+                val ds = if (cmdSetRes?.isSuccess == true) {
+                    usedCmdGameSet = true
+                    if (targetFps != null && capabilities.supportsFpsCap) {
+                        fpsCapResult = targetFps
+                        gmApplied = true
+                        snapshot = snapshot.copy(fpsCapApplied = true, gameModeApplied = true)
+                        snapshots.save(snapshot)
+                    } else if (capabilities.supportsGameMode) {
+                        gmApplied = true
+                        snapshot = snapshot.copy(gameModeApplied = true)
+                        snapshots.save(snapshot)
+                    }
+                    cmdSetRes
+                } else {
+                    if (cmdSetRes != null) {
+                        val fallbackBackend = if (capabilities.supportsGameOverlay) "game_overlay" else "legacy_cmd"
+                        snapshot = snapshot.copy(downscaleBackend = fallbackBackend)
+                        snapshots.save(snapshot)
+                        log("cmd game set thất bại, fallback sang $fallbackBackend: ${cmdSetRes.exceptionOrNull()?.message}")
+                    }
+                    withContext(Dispatchers.IO) { shell.downscale(gamePkg, ratio, currentSdk) }
+                }
                 if (ds.isFailure) {
-                    if (sdkForDownscale >= SDK_TIRAMISU) {
+                    if (currentSdk >= SDK_TIRAMISU) {
                         // Android 13+ chạy lệnh ghép `device_config put && cmd game mode`; chỉ bỏ cờ khi xác nhận NOT_APPLIED.
                         val afterState = withContext(Dispatchers.IO) { shell.readDownscaleState(gamePkg) }.getOrNull()
                         if (afterState == "NOT_APPLIED") {
-                            snapshot = snapshot.copy(downscaleApplied = false)
+                            snapshot = snapshot.copy(downscaleApplied = false, downscaleBackend = null)
                             snapshots.save(snapshot)
                             log("LỖI downscale $gamePkg: ${ds.exceptionOrNull()?.message}")
                         } else {
                             log("Cảnh báo downscale $gamePkg lỗi một phần (${afterState ?: "UNKNOWN"}): giữ cờ khôi phục để dọn dẹp")
                         }
                     } else {
-                        snapshot = snapshot.copy(downscaleApplied = false)
+                        snapshot = snapshot.copy(downscaleApplied = false, downscaleBackend = null)
                         snapshots.save(snapshot)
                         log("LỖI downscale $gamePkg: ${ds.exceptionOrNull()?.message}")
                     }
@@ -565,10 +604,11 @@ class ProfileEngineImpl(
                     val state = stateRes.getOrNull()
                     if (state != null && state.startsWith("APPLIED")) {
                         dsApplied = true
-                        log("OK downscale $ratio $gamePkg (trạng thái thật: $state)")
+                        val backendTag = if (usedCmdGameSet) " [cmd game set]" else ""
+                        log("OK downscale $ratio $gamePkg$backendTag (trạng thái thật: $state)")
                     } else {
                         if (state == "NOT_APPLIED") {
-                            snapshot = snapshot.copy(downscaleApplied = false)
+                            snapshot = snapshot.copy(downscaleApplied = false, downscaleBackend = null)
                             snapshots.save(snapshot)
                         }
                         val detail = state ?: "lỗi đọc trạng thái: ${stateRes.exceptionOrNull()?.message}"
@@ -580,11 +620,7 @@ class ProfileEngineImpl(
         _downscaleApplied.value = dsApplied
 
         // 5b. Game Mode hiệu năng trên Android 12+ và trần FPS qua game_overlay trên Android 13+.
-        var gmApplied = false
-        var fpsCapResult: Int? = null
-        val currentSdk = sdkIntProvider()
-        val targetFps = preset.targetFps?.takeIf { it in 30..240 }
-        if (applyDownscale && targetFps != null && currentSdk >= SDK_TIRAMISU) {
+        if (!usedCmdGameSet && applyDownscale && targetFps != null && capabilities.supportsFpsCap) {
             val effectiveRatio = if (ratio == "disable") null else ratio
             snapshot = snapshot.copy(fpsCapApplied = true)
             snapshots.save(snapshot)
@@ -602,7 +638,7 @@ class ProfileEngineImpl(
                 log("Cảnh báo khóa ${targetFps} FPS $gamePkg (giữ cờ rollback overlay): ${ovRes.exceptionOrNull()?.message}")
             }
         }
-        if (!gmApplied && preset.performanceGameMode && currentSdk >= SDK_S) {
+        if (!gmApplied && preset.performanceGameMode && capabilities.supportsGameMode) {
             snapshot = snapshot.copy(gameModeApplied = true)
             snapshots.save(snapshot)
             val gmRes = withContext(Dispatchers.IO) { shell.setGameMode(gamePkg, "performance", currentSdk) }
@@ -622,26 +658,26 @@ class ProfileEngineImpl(
         if (canApplyMiuiPerf) {
             snapshot = snapshot.copy(
                 miuiPerfApplied = true,
+                oemPerfAdapterId = oemPerfAdapter.id,
+                oemPerfOriginalState = oemPerfOriginal.orEmpty(),
                 origPowerBalancedMode = readOrigPowerBalanced,
                 origPowerPerfMode = readOrigPowerPerf,
                 origSpeedMode = readOrigSpeedMode
             )
             snapshots.save(snapshot)
-            val mpRes = withContext(Dispatchers.IO) { shell.setMiuiPerformanceMode(true) }
+            val mpRes = withContext(Dispatchers.IO) { oemPerfAdapter.applyPerformanceMode() }
             if (mpRes.isSuccess) {
-                val verifiedSpeed = withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("speed_mode") }.getOrNull()
-                val verifiedPerf = withContext(Dispatchers.IO) { shell.readMiuiPerfSetting("POWER_PERFORMANCE_MODE_OPEN") }.getOrNull()
-                miuiPerfOk = (verifiedSpeed == "1" || verifiedPerf == "1")
+                miuiPerfOk = mpRes.getOrNull() == true
                 log(
-                    if (miuiPerfOk) "OK: Bật Chế độ Hiệu suất MIUI (POWER_BALANCED=0, POWER_PERF=$verifiedPerf, speed_mode=$verifiedSpeed)"
-                    else "Cảnh báo Chế độ Hiệu suất MIUI: lệnh chạy OK nhưng MIUI chưa giữ cờ hiệu suất"
+                    if (miuiPerfOk) "OK: Bật Chế độ Hiệu suất ${oemPerfAdapter.displayName}"
+                    else "Cảnh báo Chế độ Hiệu suất ${oemPerfAdapter.displayName}: lệnh chạy OK nhưng chưa giữ cờ hiệu suất"
                 )
             } else {
                 // Giữ miuiPerfApplied = true + giá trị gốc vì chuỗi `&&` có thể đã ghi xong key đầu tiên.
-                log("Cảnh báo Chế độ Hiệu suất MIUI (giữ cờ rollback): ${mpRes.exceptionOrNull()?.message}")
+                log("Cảnh báo Chế độ Hiệu suất ${oemPerfAdapter.displayName} (giữ cờ rollback): ${mpRes.exceptionOrNull()?.message}")
             }
-        } else if (canChangeMiuiPerf) {
-            log("Bỏ qua Chế độ Hiệu suất MIUI: không đọc được giá trị gốc")
+        } else if (preset.performanceGameMode && capabilities.isXiaomi) {
+            log("Bỏ qua Chế độ Hiệu suất Xiaomi: không đọc được giá trị gốc")
         }
         _miuiPerfApplied.value = miuiPerfOk
 
@@ -837,16 +873,22 @@ class ProfileEngineImpl(
         }
 
         var failures = 0
+        val currentSdkRollback = sdkIntProvider()
         if (resetDownscale && snapshot.downscaleApplied) {
             val r = withContext(Dispatchers.IO) {
-                shell.downscale(snapshot.gamePkg, "disable", sdkIntProvider())
+                if (snapshot.downscaleBackend == "cmd_game_set") {
+                    val resetSet = shell.applyCmdGameSet(snapshot.gamePkg, null, null, currentSdkRollback)
+                    if (resetSet.isSuccess) resetSet
+                    else shell.downscale(snapshot.gamePkg, "disable", currentSdkRollback)
+                } else {
+                    shell.downscale(snapshot.gamePkg, "disable", currentSdkRollback)
+                }
             }
             if (r.isFailure) failures++
             log("reset downscale ${snapshot.gamePkg}: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
         } else if (snapshot.downscaleApplied) {
             log("giữ nguyên downscale cho ${snapshot.gamePkg} để lần vào game sau có hiệu lực ngay")
         }
-        val currentSdkRollback = sdkIntProvider()
         if (snapshot.fpsCapApplied && currentSdkRollback >= SDK_TIRAMISU) {
             if (!resetDownscale && snapshot.downscaleApplied) {
                 val keptRatio = runCatching { downscaleRatioProvider(snapshot.gamePkg) }.getOrNull()
@@ -892,15 +934,30 @@ class ProfileEngineImpl(
             log("khôi phục Game Mode standard (${snapshot.gamePkg}): ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
         }
         if (snapshot.miuiPerfApplied) {
+            val adapter = if (snapshot.oemPerfAdapterId == XiaomiPerformanceAdapter.ID || snapshot.oemPerfAdapterId == null) {
+                XiaomiPerformanceAdapter(shell)
+            } else {
+                GenericNoOpAdapter()
+            }
+            val originalState = if (snapshot.oemPerfOriginalState.isNotEmpty()) snapshot.oemPerfOriginalState else mapOfNotNull(
+                "POWER_BALANCED_MODE_OPEN" to snapshot.origPowerBalancedMode,
+                "POWER_PERFORMANCE_MODE_OPEN" to snapshot.origPowerPerfMode,
+                "speed_mode" to snapshot.origSpeedMode
+            )
             val r = withContext(Dispatchers.IO) {
-                shell.restoreMiuiPerformanceMode(
-                    snapshot.origPowerBalancedMode,
-                    snapshot.origPowerPerfMode,
-                    snapshot.origSpeedMode
-                )
+                adapter.restoreState(originalState)
             }
             if (r.isFailure) failures++
-            log("khôi phục Chế độ Hiệu suất MIUI: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
+            else if (adapter is XiaomiPerformanceAdapter) {
+                val stillPerf = withContext(Dispatchers.IO) {
+                    shell.readMiuiPerfSetting("POWER_PERFORMANCE_MODE_OPEN").getOrNull() == "1" ||
+                        shell.readMiuiPerfSetting("speed_mode").getOrNull() == "1"
+                }
+                if (stillPerf) {
+                    log("Cảnh báo: MIUI vẫn giữ cờ hiệu suất sau khi khôi phục")
+                }
+            }
+            log("khôi phục Chế độ Hiệu suất ${adapter.displayName}: ${if (r.isSuccess) "OK" else "LỖI: ${r.exceptionOrNull()?.message}"}")
         }
         if (snapshot.uiEffectsApplied) {
             val r = withContext(Dispatchers.IO) {
@@ -1106,6 +1163,9 @@ class ProfileEngineImpl(
     }
 }
 
+private fun mapOfNotNull(vararg entries: Pair<String, String?>): Map<String, String> =
+    entries.mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+
 private object ShizukuShellGateway : ProfileEngineImpl.ShellGateway {
     override fun isAvailable(): Boolean = ShizukuShell.isAvailable()
     override fun hasPermission(): Boolean = ShizukuShell.hasPermission()
@@ -1146,6 +1206,10 @@ private object ShizukuShellGateway : ProfileEngineImpl.ShellGateway {
         ShizukuShell.restoreRefreshRate(origMin, origPeak, origUser)
     override suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
         ShizukuShell.applyGameOverlay(pkg, ratio, fps, sdkInt)
+    override suspend fun probeCmdGameSetSupport(sdkInt: Int): Boolean =
+        ShizukuShell.probeCmdGameSetSupport(sdkInt)
+    override suspend fun applyCmdGameSet(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> =
+        ShizukuShell.applyCmdGameSet(pkg, ratio, fps, sdkInt)
     override suspend fun readDownscaleState(pkg: String): Result<String> =
         ShizukuShell.readDownscaleState(pkg)
     override suspend fun readMiuiPerfSetting(key: String): Result<String> =

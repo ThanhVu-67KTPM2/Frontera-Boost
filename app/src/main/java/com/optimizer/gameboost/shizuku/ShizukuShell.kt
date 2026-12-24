@@ -3,6 +3,7 @@ package com.optimizer.gameboost.shizuku
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import com.optimizer.gameboost.engine.DeviceCapabilities
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -21,6 +22,7 @@ import java.util.concurrent.TimeoutException
 object ShizukuShell {
 
     private const val EXEC_TIMEOUT_MS = 15_000L
+    private const val SDK_UPSIDE_DOWN_CAKE = 34
     private const val SDK_TIRAMISU = 33
     private const val SDK_S = 31
 
@@ -46,6 +48,7 @@ object ShizukuShell {
         "com.xiaomi.joyose",
         "com.zing.zalo",
         "com.facebook.orca",
+        "com.facebook.services",
         // Liên lạc, trình quay số, đồng hồ, lịch, bàn phím và các provider hệ thống lõi
         "com.android.contacts",
         "com.google.android.contacts",
@@ -128,7 +131,7 @@ object ShizukuShell {
     private val BINARY_SETTING_REGEX = Regex("^[01]$")
     private val UI_EFFECT_VALUE_REGEX = Regex("^[0-9]+(\\.[0-9]+)?$")
     private val CACHED_LRU_LINE_REGEX = Regex(
-        """^\s*#\s*\d+:\s*cch(?:\+\s*\d+)?\s+(?:CEM|CAC)\s+\S+\s+\d+:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?::[^\s/]+)?/"""
+        """^\s*#\s*\d+:\s*cch(?:\+\s*\d+)?\s+(?:CEM|CAC)(?:\s+\S+)?\s+\d+:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?::[^\s/]+)?/"""
     )
     private val PS_RSS_LINE_REGEX = Regex(
         """^\s*(\d+)\s+([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)(?::\S+)?\s*$"""
@@ -141,7 +144,8 @@ object ShizukuShell {
     )
     private val AUTO_TRIM_PROTECTED_PREFIXES = listOf(
         "com.xiaomi.", "com.miui.", "com.qualcomm.", "com.qti.", "android.process.",
-        "com.google.android.gms", "com.google.android.gsf", "com.facebook.orca"
+        "com.google.android.gms", "com.google.android.gsf", "com.facebook.orca",
+        "com.facebook.services"
     )
 
     fun isAvailable(): Boolean = try {
@@ -203,15 +207,30 @@ object ShizukuShell {
 
     /** Shizuku.newProcess là private trong 13.1.5 nên gọi qua reflection. */
     private fun newProcessCompat(cmd: Array<String>): ShizukuRemoteProcess {
-        val m = Shizuku::class.java.getDeclaredMethod(
-            "newProcess",
-            Array<String>::class.java,
-            Array<String>::class.java,
-            String::class.java
-        )
-        m.isAccessible = true
-        return (m.invoke(null, cmd, null, null) as? ShizukuRemoteProcess)
-            ?: throw IllegalStateException("Shizuku.newProcess trả về null")
+        if (!isAvailable()) {
+            throw IllegalStateException("Shizuku binder không khả dụng")
+        }
+        val m = try {
+            Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            ).apply { isAccessible = true }
+        } catch (t: Throwable) {
+            throw IllegalStateException("Không tìm thấy Shizuku.newProcess (API Shizuku không tương thích)", t)
+        }
+        return try {
+            (m.invoke(null, cmd, null, null) as? ShizukuRemoteProcess)
+                ?: throw IllegalStateException("Shizuku.newProcess trả về null")
+        } catch (t: InvocationTargetException) {
+            val cause = t.cause ?: t
+            throw IllegalStateException("Shizuku.newProcess thất bại: ${cause.message ?: cause.javaClass.simpleName}", cause)
+        } catch (t: IllegalStateException) {
+            throw t
+        } catch (t: Throwable) {
+            throw IllegalStateException("Không thể gọi Shizuku.newProcess: ${t.message ?: t.javaClass.simpleName}", t)
+        }
     }
 
     /** true chỉ khi package hợp lệ, không nằm trong whitelist bảo vệ và không phải app nhạy cảm. */
@@ -305,6 +324,37 @@ object ShizukuShell {
         if (!isSafe(pkg)) return Result.failure(SecurityException("Blocked: $pkg không an toàn để chỉnh game_overlay"))
         val cmd = buildGameOverlayCommand(pkg, ratio, fps, sdkInt)
             ?: return Result.failure(IllegalArgumentException("Tham số game_overlay không hợp lệ hoặc SDK < 33"))
+        return exec(cmd).mapCatching { checkNoErrorOutput(it) }
+    }
+
+    /** Dựng lệnh `cmd game set` (Android 14–17) làm backend ưu tiên khi thiết bị hỗ trợ. */
+    fun buildCmdGameSetCommand(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): String? {
+        if (sdkInt < SDK_UPSIDE_DOWN_CAKE) return null
+        if (!PKG_REGEX.matches(pkg)) return null
+        val effRatio = ratio?.trim()?.takeIf { it.isNotEmpty() && it != "disable" }
+        if (effRatio != null && !RATIO_REGEX.matches(effRatio)) return null
+        if (fps != null && fps !in 30..240) return null
+        if (effRatio == null && fps == null) {
+            return "cmd game reset $pkg"
+        }
+        return buildString {
+            append("cmd game set --mode performance")
+            if (effRatio != null) append(" --downscale $effRatio")
+            if (fps != null) append(" --fps $fps")
+            append(" $pkg")
+        }
+    }
+
+    suspend fun probeCmdGameSetSupport(sdkInt: Int): Boolean {
+        if (sdkInt < SDK_UPSIDE_DOWN_CAKE) return false
+        val out = exec("cmd game --help").getOrNull() ?: return false
+        return DeviceCapabilities.detectCmdGameSetSupport(out)
+    }
+
+    suspend fun applyCmdGameSet(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
+        if (!isSafe(pkg)) return Result.failure(SecurityException("Blocked: $pkg không an toàn để chỉnh cmd game set"))
+        val cmd = buildCmdGameSetCommand(pkg, ratio, fps, sdkInt)
+            ?: return Result.failure(IllegalArgumentException("Tham số cmd game set không hợp lệ hoặc SDK < 34"))
         return exec(cmd).mapCatching { checkNoErrorOutput(it) }
     }
 
@@ -435,6 +485,13 @@ object ShizukuShell {
     suspend fun compileSpeedProfile(pkg: String): Result<String> {
         if (!isSafe(pkg)) return Result.failure(SecurityException("Blocked: $pkg không an toàn để siết"))
         return exec("cmd package compile -m speed-profile -f $pkg")
+    }
+
+    /** Kiểm tra nhanh app có đang chạy tiến trình (có PID) hay không để tránh áp downscale/relaunch làm reset game. */
+    suspend fun isPackageRunning(pkg: String): Boolean {
+        if (!PKG_REGEX.matches(pkg)) return false
+        val out = exec("pidof $pkg").getOrNull()?.trim().orEmpty()
+        return out.isNotEmpty() && out.split(Regex("\\s+")).any { it.toIntOrNull() != null }
     }
 
     /** Dựng lệnh mở ứng dụng qua shell (fallback khi Activity không ở foreground). */
@@ -665,27 +722,41 @@ object ShizukuShell {
         ).mapCatching { checkNoErrorOutput(it) }
     }
 
+    fun buildRestoreMiuiPerformanceCommand(
+        origPowerBalanced: String?,
+        origPowerPerf: String?,
+        origSpeed: String?
+    ): Result<String?> {
+        val cmds = buildList {
+            // Tắt cờ hiệu suất TRƯỚC rồi mới bật lại Balanced; trên MIUI `delete` đôi khi không kích hoạt ContentObserver tắt tile.
+            if (origPowerPerf != null) {
+                val targetPerf = origPowerPerf.ifEmpty { "0" }
+                buildRestoreSystemBinaryCommand("POWER_PERFORMANCE_MODE_OPEN", targetPerf)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_PERFORMANCE_MODE_OPEN gốc không hợp lệ: $origPowerPerf"))
+            }
+            if (origSpeed != null) {
+                val targetSpeed = origSpeed.ifEmpty { "0" }
+                buildRestoreSystemBinaryCommand("speed_mode", targetSpeed)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị speed_mode gốc không hợp lệ: $origSpeed"))
+            }
+            if (origPowerBalanced != null) {
+                val targetBalanced = origPowerBalanced.ifEmpty { "1" }
+                buildRestoreSystemBinaryCommand("POWER_BALANCED_MODE_OPEN", targetBalanced)?.let { add(it) }
+                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_BALANCED_MODE_OPEN gốc không hợp lệ: $origPowerBalanced"))
+            }
+        }
+        return Result.success(cmds.takeIf { it.isNotEmpty() }?.joinToString(" && "))
+    }
+
     suspend fun restoreMiuiPerformanceMode(
         origPowerBalanced: String?,
         origPowerPerf: String?,
         origSpeed: String?
     ): Result<String> {
-        val cmds = buildList {
-            if (origPowerBalanced != null) {
-                buildRestoreSystemBinaryCommand("POWER_BALANCED_MODE_OPEN", origPowerBalanced)?.let { add(it) }
-                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_BALANCED_MODE_OPEN gốc không hợp lệ: $origPowerBalanced"))
-            }
-            if (origPowerPerf != null) {
-                buildRestoreSystemBinaryCommand("POWER_PERFORMANCE_MODE_OPEN", origPowerPerf)?.let { add(it) }
-                    ?: return Result.failure(IllegalArgumentException("Giá trị POWER_PERFORMANCE_MODE_OPEN gốc không hợp lệ: $origPowerPerf"))
-            }
-            if (origSpeed != null) {
-                buildRestoreSystemBinaryCommand("speed_mode", origSpeed)?.let { add(it) }
-                    ?: return Result.failure(IllegalArgumentException("Giá trị speed_mode gốc không hợp lệ: $origSpeed"))
-            }
-        }
-        if (cmds.isEmpty()) return Result.success("OK")
-        return exec(cmds.joinToString(" && ")).mapCatching { checkNoErrorOutput(it) }
+        val cmd = buildRestoreMiuiPerformanceCommand(origPowerBalanced, origPowerPerf, origSpeed)
+            .getOrElse { return Result.failure(it) }
+            ?: return Result.success("OK")
+        return exec(cmd).mapCatching { checkNoErrorOutput(it) }
     }
 
     // ---- UI Blurs & Animation Scales ----
@@ -758,7 +829,8 @@ object ShizukuShell {
         val lines = output.lines()
         // Khớp chính xác pkg (không nhận package cùng tiền tố như pkg.max), thử mọi block chứa pkg.
         val pkgRe = Regex("(?<![A-Za-z0-9_.])" + Regex.escape(pkg) + "(?![A-Za-z0-9_.])")
-        val scaleRe = Regex("(?i)(?:scaling|downscale)\\w*\\s*[:=]\\s*([0-9]*\\.?[0-9]+)")
+        val scaleRe = Regex("(?i)(?:scaling|downscale(?:factor)?)\\s*[:=]\\s*([0-9]*\\.?[0-9]+)")
+        val disabledRe = Regex("(?i)(?:downscale(?:factor)?\\s*[:=]\\s*disabled?|disable)")
         var sawDisable = false
         var sawPkg = false
         for ((idx, line) in lines.withIndex()) {
@@ -773,7 +845,7 @@ object ShizukuShell {
             val window = block.joinToString("\n")
             val m = scaleRe.find(window)
             if (m == null) {
-                if (window.contains("disable", ignoreCase = true)) sawDisable = true
+                if (disabledRe.containsMatchIn(window)) sawDisable = true
                 continue
             }
             val ratio = m.groupValues[1].toFloatOrNull() ?: continue

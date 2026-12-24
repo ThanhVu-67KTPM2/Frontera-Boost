@@ -89,6 +89,8 @@ class ProfileEngineImplTest {
         var setMiuiPerfHandler: ((Boolean) -> Result<String>)? = null,
         var readUiEffectHandler: ((String) -> Result<String>)? = null,
         var applyUiEffectsHandler: (() -> Result<String>)? = null,
+        var cmdGameSetSupported: Boolean = false,
+        var cmdGameSetHandler: ((String, String?, Int?, Int) -> Result<String>)? = null,
         var cachedPackages: List<String> = emptyList(),
         var downscaleHandler: (String, String, Int) -> Result<String> = { _, _, _ -> Result.success("OK") },
         var downscaleStateHandler: ((String) -> Result<String>)? = null,
@@ -114,6 +116,8 @@ class ProfileEngineImplTest {
         val restoreRefreshRateCalls = mutableListOf<Pair<String?, String?>>()
         val restoreUserRefreshRateCalls = mutableListOf<String?>()
         val overlayCalls = mutableListOf<Triple<String?, Int?, Int>>()
+        val cmdGameSetCalls = mutableListOf<Triple<String?, Int?, Int>>()
+        var probeCmdGameSetCalls = 0
         val setMiuiPerfCalls = mutableListOf<Boolean>()
         val restoreMiuiPerfCalls = mutableListOf<Triple<String?, String?, String?>>()
         var applyUiEffectsCalls = 0
@@ -220,6 +224,21 @@ class ProfileEngineImplTest {
         override suspend fun applyGameOverlay(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
             overlayCalls += Triple(ratio, fps, sdkInt)
             return overlayHandler?.invoke(pkg, ratio, fps, sdkInt) ?: Result.success("OK")
+        }
+
+        override suspend fun probeCmdGameSetSupport(sdkInt: Int): Boolean {
+            probeCmdGameSetCalls++
+            return cmdGameSetSupported
+        }
+
+        override suspend fun applyCmdGameSet(pkg: String, ratio: String?, fps: Int?, sdkInt: Int): Result<String> {
+            cmdGameSetCalls += Triple(ratio, fps, sdkInt)
+            val result = cmdGameSetHandler?.invoke(pkg, ratio, fps, sdkInt) ?: Result.success("OK")
+            if (result.isSuccess) {
+                if (ratio == null || ratio == "disable") appliedDownscales.remove(pkg)
+                else appliedDownscales[pkg] = ratio
+            }
+            return result
         }
 
         override suspend fun readDownscaleState(pkg: String): Result<String> {
@@ -1841,5 +1860,119 @@ class ProfileEngineImplTest {
             shell.trimSafeCachedCalls
         )
         assertEquals(2, engine.ramTrimmedCount.value)
+    }
+
+    @Test
+    fun enterGame_genericOemAdapter_performsNoMiuiCalls(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(
+            readMiuiPerfHandler = { Result.success("0") }
+        )
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 34 },
+            isXiaomiProvider = { false }
+        )
+
+        assertTrue(engine.enterGame("com.garena.ffvn").isSuccess)
+        assertFalse(engine.miuiPerfApplied.value)
+        assertTrue(shell.setMiuiPerfCalls.isEmpty())
+        assertNull(repo.snapshot?.oemPerfAdapterId)
+        assertTrue(repo.snapshot?.oemPerfOriginalState.orEmpty().isEmpty())
+    }
+
+    @Test
+    fun enterGame_applyDownscaleFalse_skipsDownscaleOverlayAndCmdGameSet(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(cmdGameSetSupported = true)
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 36 },
+            presetProvider = { GameProfilePreset(targetFps = 90) }
+        )
+
+        assertTrue(engine.enterGame("com.garena.ffvn", applyDownscale = false).isSuccess)
+        assertTrue(shell.downscaleCalls.isEmpty())
+        assertTrue(shell.overlayCalls.isEmpty())
+        assertTrue(shell.cmdGameSetCalls.isEmpty())
+        assertEquals(0, shell.probeCmdGameSetCalls)
+    }
+
+    @Test
+    fun snapshot_backwardCompatibleWithoutOemAndBackendFields() {
+        val legacyJson = """{"gamePkg":"com.dts.freefireth","createdAt":1234,"apps":[],"downscaleApplied":true,"schemaVersion":1,"miuiPerfApplied":true,"origPowerBalancedMode":"1","origPowerPerfMode":"0","origSpeedMode":"0"}"""
+        val json = Json { ignoreUnknownKeys = true }
+
+        val decoded = json.decodeFromString(Snapshot.serializer(), legacyJson)
+
+        assertNull(decoded.oemPerfAdapterId)
+        assertTrue(decoded.oemPerfOriginalState.isEmpty())
+        assertNull(decoded.downscaleBackend)
+        assertTrue(decoded.miuiPerfApplied)
+        assertEquals("1", decoded.origPowerBalancedMode)
+    }
+
+    @Test
+    fun enterGame_android11_skipsDownscaleGameModeAndFpsCap(): Unit = runBlocking {
+        val repo = FakeProfileRepository(setOf("com.facebook.katana"))
+        val shell = FakeShellGateway(zenMode = 0)
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { true },
+            sdkIntProvider = { 30 },
+            presetProvider = { GameProfilePreset(performanceGameMode = true, targetFps = 90) },
+            isXiaomiProvider = { false }
+        )
+
+        assertTrue(engine.enterGame("com.garena.ffvn").isSuccess)
+        assertTrue(shell.downscaleCalls.isEmpty())
+        assertTrue(shell.gameModeCalls.isEmpty())
+        assertTrue(shell.overlayCalls.isEmpty())
+        assertTrue(shell.cmdGameSetCalls.isEmpty())
+        assertTrue(engine.dndApplied.value)
+        assertEquals(listOf("com.facebook.katana"), repo.snapshot?.apps?.map { it.pkg })
+    }
+
+    @Test
+    fun enterGame_android14WithCmdGameSetSupport_usesCmdGameSetAndPersistsBackend(): Unit = runBlocking {
+        val repo = FakeProfileRepository(emptySet())
+        val shell = FakeShellGateway(cmdGameSetSupported = true)
+        val engine = ProfileEngineImpl(
+            context = createFakeContext(),
+            repo = repo,
+            snapshots = SnapshotStore(repo),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            shell = shell,
+            dndEnabledProvider = { false },
+            sdkIntProvider = { 34 },
+            downscaleRatioProvider = { "0.75" },
+            presetProvider = { GameProfilePreset(targetFps = 90) },
+            isXiaomiProvider = { false }
+        )
+
+        assertTrue(engine.enterGame("com.garena.ffvn").isSuccess)
+        assertEquals(1, shell.probeCmdGameSetCalls)
+        assertEquals(listOf(Triple("0.75", 90, 34)), shell.cmdGameSetCalls)
+        assertTrue(shell.downscaleCalls.isEmpty())
+        assertEquals("cmd_game_set", repo.snapshot?.downscaleBackend)
+        assertTrue(engine.downscaleApplied.value)
+        assertEquals(90, engine.fpsCapApplied.value)
+
+        assertTrue(engine.rollbackAll().isSuccess)
+        assertEquals(Triple<String?, Int?, Int>(null, null, 34), shell.cmdGameSetCalls.last())
     }
 }

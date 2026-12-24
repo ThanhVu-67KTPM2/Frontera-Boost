@@ -13,6 +13,7 @@
         tools:ignore="QueryAllPackagesPermission" />
 
     <application
+        android:enableOnBackInvokedCallback="true"
         android:name=".GameBoostApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

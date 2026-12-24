@@ -23,7 +23,6 @@ class ProfileRepositoryImpl(private val context: Context) : ProfileRepository {
 
         val DEFAULT_RESTRICT_PACKAGES: Set<String> = setOf(
             "com.ss.android.ugc.trill", // TikTok
-            "com.facebook.katana",      // Facebook
             "com.instagram.android",    // Instagram
             "com.lemon.lvoverseas",     // CapCut
             "com.shopee.vn"             // Shopee
